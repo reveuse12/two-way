@@ -1,0 +1,242 @@
+package com.twoway.app
+
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.Assert.*
+import org.junit.Test
+import java.math.BigInteger
+import java.security.KeyPairGenerator
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
+import java.security.spec.ECGenParameterSpec
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.X509TrustManager
+import okhttp3.tls.HeldCertificate
+
+class Phase0SpikeTests {
+
+    @Test
+    fun pairingParserAcceptsValidUriAndRejectsMalformed() {
+        val fp = "a".repeat(64)
+        val parsed = PairingParser.parse("twoway://pair?ip=192.168.1.50&port=54321&cert_sha256=$fp&nonce=abc123")
+        assertNotNull(parsed)
+        assertEquals("192.168.1.50", parsed!!.ip)
+        assertEquals(54321, parsed.port)
+        assertEquals(fp, parsed.certSha256)
+        assertEquals("abc123", parsed.nonce)
+
+        assertNull(PairingParser.parse("http://pair?ip=1.2.3.4&port=80&cert_sha256=$fp&nonce=1"))
+        assertNull(PairingParser.parse("twoway://pair?ip=1.2.3.4&port=99999&cert_sha256=$fp&nonce=1"))
+        assertNull(PairingParser.parse("twoway://pair?ip=1.2.3.4&port=80&cert_sha256=short&nonce=1"))
+    }
+
+    @Test
+    fun pinnedLeafTrustManagerAcceptsMatchingAndRejectsMismatch() {
+        val cert = HeldCertificate.Builder()
+            .ecdsa256()
+            .commonName("TwoWay Mac")
+            .build()
+        val x509 = cert.certificate
+        val actualFp = PinnedLeafTrustManager.sha256Hex(x509.encoded)
+
+        val goodTm = PinnedLeafTrustManager(actualFp)
+        goodTm.checkServerTrusted(arrayOf(x509), "ECDHE_ECDSA")
+
+        val badTm = PinnedLeafTrustManager("0".repeat(64))
+        try {
+            badTm.checkServerTrusted(arrayOf(x509), "ECDHE_ECDSA")
+            fail("Expected CertificateException for mismatched fingerprint")
+        } catch (_: CertificateException) {
+            // Expected
+        }
+    }
+
+    @Test
+    fun okHttpTls13LoopbackWebSocketWithSelfSignedEcdsaP256() {
+        val serverCert = HeldCertificate.Builder()
+            .ecdsa256()
+            .addSubjectAlternativeName("127.0.0.1")
+            .commonName("TwoWay Mac")
+            .build()
+        val expectedFp = PinnedLeafTrustManager.sha256Hex(serverCert.certificate.encoded)
+
+        val keyStore = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType()).apply {
+            load(null, null)
+            setKeyEntry("server", serverCert.keyPair.private, charArrayOf(), arrayOf(serverCert.certificate))
+        }
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+            init(keyStore, charArrayOf())
+        }
+        val serverSsl = SSLContext.getInstance("TLSv1.3").apply {
+            init(kmf.keyManagers, null, null)
+        }
+
+        val server = MockWebServer()
+        server.useHttps(serverSsl.socketFactory, false)
+        server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (text == "PING") webSocket.send("PONG")
+            }
+        }))
+        server.start()
+
+        try {
+            val client = PinnedTlsClientFactory.createClient(expectedFp)
+            val request = okhttp3.Request.Builder()
+                .url("https://127.0.0.1:${server.port}/ws/control")
+                .build()
+
+            val latch = CountDownLatch(1)
+            var received: String? = null
+            var tlsVersion: String? = null
+
+            client.newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    tlsVersion = response.handshake?.tlsVersion?.javaName
+                    webSocket.send("PING")
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    received = text
+                    latch.countDown()
+                    webSocket.close(1000, "done")
+                }
+            })
+
+            assertTrue("Timed out waiting for PONG", latch.await(5, TimeUnit.SECONDS))
+            assertEquals("PONG", received)
+            assertEquals("TLSv1.3", tlsVersion)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun wireCodecSerializesAndParsesNotificationAndFileOffer() {
+        val notifJson = WireCodec.notificationEvent(
+            sequenceId = 7,
+            event = NotificationEventPayload(
+                notificationKey = "k1",
+                packageName = "com.whatsapp",
+                appName = "WhatsApp",
+                iconHash = "abc",
+                title = "Alex",
+                body = "Hey",
+                actions = listOf(NotificationActionSpec("act_0", "Reply", true))
+            )
+        )
+        val parsedNotif = WireCodec.parsePayloadType(notifJson)
+        assertNotNull(parsedNotif)
+        assertEquals("notification", parsedNotif!!.first)
+        assertEquals("k1", parsedNotif.second.getString("notificationKey"))
+
+        val offerJson = WireCodec.fileOffer(
+            sequenceId = 8,
+            offer = FileOfferPayload(
+                transferId = "t1",
+                fileName = "photo.jpg",
+                fileSize = 1024,
+                sha256Hash = "f".repeat(64)
+            )
+        )
+        val parsedOffer = WireCodec.parsePayloadType(offerJson)
+        assertNotNull(parsedOffer)
+        assertEquals("fileOffer", parsedOffer!!.first)
+        assertEquals("photo.jpg", parsedOffer.second.getString("fileName"))
+    }
+
+    @Test
+    fun edgeCasesMalformedPayloadsSha256AndUriNormalization() {
+        // Uppercase SHA-256 hex in URI normalizes to lowercase
+        val upperFp = "A".repeat(64)
+        val normalized = PairingParser.parse("twoway://pair?ip=10.0.0.5&port=8080&cert_sha256=$upperFp&nonce=n1")
+        assertNotNull(normalized)
+        assertEquals("a".repeat(64), normalized!!.certSha256)
+
+        // Port 0 and missing nonce rejected
+        assertNull(PairingParser.parse("twoway://pair?ip=10.0.0.5&port=0&cert_sha256=$upperFp&nonce=n1"))
+        assertNull(PairingParser.parse("twoway://pair?ip=10.0.0.5&port=8080&cert_sha256=$upperFp"))
+
+        // Malformed WireCodec JSON returns null safely
+        assertNull(WireCodec.parsePayloadType("{not-json"))
+        assertNull(WireCodec.parsePayloadType("{}"))
+
+        // Known SHA-256 test vector for "abc"
+        assertEquals(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            DualLaneClient.sha256Hex("abc".toByteArray())
+        )
+    }
+
+    @Test
+    fun phase2ClipboardEchoSuppressionAndWireModels() {
+        val suppressor = ClipboardEchoSuppressor(cooldownMs = 2000L)
+        val hash = ClipboardEchoSuppressor.fnv1a64("hello-mac")
+        assertFalse(suppressor.shouldSuppressOutbound(hash, nowMs = 1000L))
+        suppressor.recordInbound(hash, nowMs = 1000L)
+        assertTrue(suppressor.shouldSuppressOutbound(hash, nowMs = 1500L))
+        assertFalse(suppressor.shouldSuppressOutbound(hash, nowMs = 3500L))
+
+        val clipJson = WireCodec.clipboard(sequenceId = 1, text = "hello", contentHash = hash)
+        val parsedClip = WireCodec.parsePayloadType(clipJson)
+        assertNotNull(parsedClip)
+        assertEquals("clipboard", parsedClip!!.first)
+        assertEquals("hello", parsedClip.second.getString("text"))
+
+        val batJson = WireCodec.batteryStatus(sequenceId = 2, levelPercent = 91, isCharging = true, networkType = "wifi")
+        val parsedBat = WireCodec.parsePayloadType(batJson)
+        assertEquals("battery", parsedBat!!.first)
+        assertEquals(91, parsedBat.second.getInt("levelPercent"))
+
+        val mediaJson = WireCodec.mediaState(sequenceId = 3, title = "Track", artist = "Artist", isPlaying = true)
+        val parsedMedia = WireCodec.parsePayloadType(mediaJson)
+        assertEquals("media", parsedMedia!!.first)
+        assertEquals("Track", parsedMedia.second.getString("title"))
+    }
+
+    @Test
+    fun phase3And4OfflineQueueOemWizardSdpSignerAndBilling() {
+        // 1. OfflineQueue differentiated TTL (3m low vs 15m high) and 50-item cap
+        val queue = OfflineQueue(maxItems = 3)
+        queue.enqueue("low1", "{}", QueuePriority.LOW, nowMs = 0L)
+        queue.enqueue("high1", "{}", QueuePriority.HIGH, nowMs = 0L)
+        // After 4 minutes: low1 expired, high1 still valid
+        val drained = queue.drainValid(nowMs = 4 * 60 * 1000L)
+        assertEquals(1, drained.size)
+        assertEquals("high1", drained[0].key)
+
+        // 2. OEM Battery Wizard detects major vendors
+        assertTrue(OemBatteryWizard.guideFor("Samsung").vendor.contains("Samsung"))
+        assertTrue(OemBatteryWizard.guideFor("Xiaomi").vendor.contains("Xiaomi"))
+        assertTrue(OemBatteryWizard.guideFor("Google").steps.isNotEmpty())
+
+        // 3. ECDSA P-256 SDP Signer
+        val kpg = KeyPairGenerator.getInstance("EC")
+        kpg.initialize(ECGenParameterSpec("secp256r1"))
+        val kp = kpg.generateKeyPair()
+        val sdp = "v=0\r\na=fingerprint:sha-256 AA:BB\r\n"
+        val sig = AndroidSdpSigner.sign(sdp, kp)
+        assertTrue(AndroidSdpSigner.verify(sdp, sig, kp.public))
+        assertFalse(AndroidSdpSigner.verify("$sdp-tampered", sig, kp.public))
+
+        // 4. Content-free FCM wake & PlayBillingManager
+        assertTrue(FcmWakeHandler.isContentFreeWake(mapOf("type" to "wake")))
+        assertFalse(FcmWakeHandler.isContentFreeWake(mapOf("type" to "wake", "body" to "leaked")))
+        val billing = PlayBillingManager()
+        assertFalse(billing.isPro)
+        billing.updateFromRevenueCat(setOf("pro"))
+        assertTrue(billing.isPro)
+
+        // 5. WireCodec CallEvent & SyncDigest
+        val callJson = WireCodec.callEvent(10, "c1", "RINGING", "Mom", "+1555")
+        assertEquals("callEvent", WireCodec.parsePayloadType(callJson)!!.first)
+        val digestJson = WireCodec.syncDigest(11, listOf("k1", "k2"))
+        assertEquals("syncDigest", WireCodec.parsePayloadType(digestJson)!!.first)
+    }
+}

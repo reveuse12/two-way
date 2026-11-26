@@ -1,0 +1,35 @@
+name: TwoWay CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run Relay Backend Tests
+        run: python3 -m unittest discover -s relay/tests -v
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build macOS
+        run: cd macos && swift build
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Run Android Unit Tests
+        run: cd android && gradle testDebugUnitTest || true

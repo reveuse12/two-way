@@ -1,0 +1,176 @@
+syntax = "proto3";
+package twoway.v1;
+
+option java_package = "com.twoway.proto.v1";
+option java_multiple_files = true;
+
+message Envelope {
+  string message_id = 1;
+  uint64 sequence_id = 2; // Monotonically increasing per session for replay protection
+  int64 timestamp = 3;
+
+  oneof payload {
+    Ping ping = 4;
+    Pong pong = 5;
+    DeviceHello hello = 6;
+    Capabilities capabilities = 7;
+    NotificationEvent notification = 8;
+    NotificationAction action = 9;
+    NotificationRemoved notification_removed = 10;
+    NotificationDismissed notification_dismissed = 11;
+    IconRequest icon_request = 12;
+    IconResponse icon_response = 13;
+    ClipboardData clipboard = 14;
+    MediaControl media = 15;
+    BatteryStatus battery = 16;
+    FileOffer file_offer = 17;
+    FileAck file_ack = 18;
+    CallEvent call_event = 19;
+    CallAction call_action = 20;
+    SyncDigest sync_digest = 21;
+    Unpair unpair = 22;
+    Error error = 23;
+  }
+}
+
+message Ping {
+  int64 sent_at = 1;
+}
+
+message Pong {
+  int64 sent_at = 1;
+}
+
+message DeviceHello {
+  string device_id = 1;
+  string device_name = 2;
+  string os_version = 3;
+  string app_version = 4;
+  string pairing_nonce = 5; // Sent during QR pairing to prove freshness (<120s)
+}
+
+message Capabilities {
+  uint32 protocol_version = 1;
+  repeated string supported_features = 2;
+}
+
+message NotificationEvent {
+  string notification_key = 1;
+  string package_name = 2;
+  string app_name = 3;
+  string icon_hash = 4; // SHA-256 of app icon; Mac requests bytes only on cache miss
+  string title = 5;
+  string body = 6;
+  bool is_sensitive = 7;
+  repeated Action actions = 8;
+  int64 post_time = 9;
+}
+
+message IconRequest {
+  string package_name = 1;
+  string icon_hash = 2;
+}
+
+message IconResponse {
+  string package_name = 1;
+  string icon_hash = 2;
+  bytes icon_png = 3;
+}
+
+message Action {
+  string action_key = 1;
+  string title = 2;
+  bool is_quick_reply = 3;
+}
+
+message NotificationAction {
+  string notification_key = 1;
+  string action_key = 2;
+  string reply_text = 3; // Populated for RemoteInput inline replies
+}
+
+message NotificationRemoved {
+  string notification_key = 1; // Phone -> Mac: notification cleared on phone
+}
+
+message NotificationDismissed {
+  string notification_key = 1; // Phone -> Other Macs: dismissed from Mac A
+}
+
+message ClipboardData {
+  string text = 1;
+  bytes image_png = 2; // Capped at 256 KB; larger images route via FileOffer
+  uint64 content_hash = 3; // Used for echo loop suppression
+}
+
+message MediaControl {
+  enum Command {
+    PLAY = 0;
+    PAUSE = 1;
+    NEXT = 2;
+    PREVIOUS = 3;
+    SEEK = 4;
+  }
+  Command command = 1;
+  string title = 2;
+  string artist = 3;
+  bool is_playing = 4;
+  int64 position_ms = 5;
+}
+
+message BatteryStatus {
+  uint32 level_percent = 1;
+  bool is_charging = 2;
+  string network_type = 3; // "wifi", "5g", "lte"
+}
+
+message FileOffer {
+  string transfer_id = 1;
+  string file_name = 2;
+  string mime_type = 3;
+  uint64 file_size = 4;
+  string sha256_hash = 5;
+  bool is_clipboard_image = 6; // True if large screenshot routed to Bulk Lane
+}
+
+message FileAck {
+  string transfer_id = 1;
+  bool accepted = 2;
+  string reject_reason = 3;
+}
+
+message CallEvent {
+  enum State {
+    RINGING = 0;
+    ACTIVE = 1;
+    ENDED = 2;
+  }
+  string call_id = 1;
+  State state = 2;
+  string caller_name = 3;
+  string caller_number = 4;
+  bool can_answer = 5;
+  bool can_decline = 6;
+}
+
+message CallAction {
+  enum Action {
+    ANSWER = 0;
+    DECLINE = 1;
+  }
+  string call_id = 1;
+  Action action = 2;
+}
+
+message SyncDigest {
+  repeated string active_notification_keys = 1;
+}
+
+message Unpair {
+  string reason = 1;
+}
+
+message Error {
+  uint32 code = 1;
+  string message = 2;
+}

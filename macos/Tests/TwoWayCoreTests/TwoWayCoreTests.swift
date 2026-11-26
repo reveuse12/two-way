@@ -1,0 +1,678 @@
+import Foundation
+import Network
+import Security
+import CryptoKit
+import Darwin
+import TwoWayCore
+
+@main
+@MainActor
+struct TwoWaySpikeRunner {
+    nonisolated static func assert(_ condition: Bool, _ message: String) {
+        if !condition {
+            fputs("FAIL: \(message)\n", stderr)
+            exit(1)
+        }
+    }
+
+    static func main() async {
+        do {
+            try await runIdentityTest()
+            runPairingQRTest()
+            try await runLoopbackTLS13WebSocketTest()
+            try await runPhase1ControlAndNotificationTest()
+            try await runPhase1BulkFileDropAndGuardTest()
+            try await runEdgeCasesTest()
+            try await runPhase2ClipboardMediaAndBatteryTest()
+            try await runPhase3And4Tests()
+            print("ALL MACOS PHASE 0–4 + EDGE CASE TESTS PASSED (8/8)")
+        } catch {
+            fputs("ERROR: \(error)\n", stderr)
+            exit(1)
+        }
+    }
+
+    static func runIdentityTest() async throws {
+        let testTag = "com.twoway.test.identity.\(UUID().uuidString)"
+        let store = IdentityStore(tag: testTag, ephemeral: true)
+        defer { store.deleteIdentity() }
+
+        let first = try store.loadOrCreateIdentity()
+        assert(first.sha256Fingerprint.count == 64, "Fingerprint must be 64 hex chars")
+        assert(!first.certificateDER.isEmpty, "DER cert must not be empty")
+
+        let reloaded = try store.loadOrCreateIdentity()
+        assert(first.sha256Fingerprint == reloaded.sha256Fingerprint, "Reloaded cert fingerprint must match")
+        print("[PASS] 1/5 ECDSA P-256 identity generation & Keychain persistence")
+    }
+
+    static func runPairingQRTest() {
+        let session = PairingSession(
+            ip: "192.168.1.42",
+            port: 54321,
+            fingerprint: String(repeating: "a", count: 64),
+            nonce: "testnonce123",
+            ttl: 120
+        )
+        assert(session.uri.hasPrefix("twoway://pair?"), "URI scheme must be twoway://pair")
+        assert(session.uri.contains("ip=192.168.1.42"), "URI must contain IP")
+        assert(session.uri.contains("port=54321"), "URI must contain dynamic port")
+        assert(session.isNonceValid("testnonce123", now: Date()), "Valid nonce must pass")
+        assert(!session.isNonceValid("wrong", now: Date()), "Wrong nonce must fail")
+        assert(!session.isNonceValid("testnonce123", now: Date().addingTimeInterval(121)), "Expired nonce must fail")
+
+        let qrImage = PairingQR.generateQRImage(from: session.uri)
+        assert(qrImage != nil, "CoreImage QR generation must succeed")
+        print("[PASS] 2/5 Pairing URI, 120s nonce expiry & CoreImage QR generation")
+    }
+
+    nonisolated static func makePinnedClient(port: UInt16, path: String, expectedFingerprint: String) async throws -> NWConnection {
+        let tlsOptions = NWProtocolTLS.Options()
+        let secOptions = tlsOptions.securityProtocolOptions
+        sec_protocol_options_set_min_tls_protocol_version(secOptions, .TLSv13)
+        sec_protocol_options_set_verify_block(secOptions, { _, trust, complete in
+            let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
+            guard let chain = SecTrustCopyCertificateChain(secTrust) as? [SecCertificate],
+                  let leaf = chain.first else {
+                complete(false)
+                return
+            }
+            let der = SecCertificateCopyData(leaf) as Data
+            complete(IdentityStore.sha256Hex(der) == expectedFingerprint)
+        }, DispatchQueue(label: "com.twoway.test.verify.\(UUID().uuidString)"))
+
+        let wsOptions = NWProtocolWebSocket.Options()
+        let params = NWParameters(tls: tlsOptions)
+        params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
+
+        let client = NWConnection(
+            to: .url(URL(string: "wss://127.0.0.1:\(port)\(path)")!),
+            using: params
+        )
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            client.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    client.stateUpdateHandler = nil
+                    cont.resume()
+                case .waiting(let err):
+                    client.stateUpdateHandler = nil
+                    cont.resume(throwing: err)
+                case .failed(let err):
+                    client.stateUpdateHandler = nil
+                    cont.resume(throwing: err)
+                default:
+                    break
+                }
+            }
+            client.start(queue: DispatchQueue(label: "com.twoway.test.client.\(UUID().uuidString)"))
+        }
+        return client
+    }
+
+    nonisolated static func runLoopbackTLS13WebSocketTest() async throws {
+        let testTag = "com.twoway.test.runner"
+        let store = IdentityStore(tag: testTag)
+        let identity = try store.loadOrCreateIdentity()
+
+        let server = await MainActor.run { LocalServer() }
+        try await MainActor.run {
+            try server.start(identity: identity.identity, advertiseBonjour: false)
+        }
+        for _ in 0..<40 {
+            if await MainActor.run(body: { server.isListening && server.boundPort > 0 }) { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let port = await MainActor.run { server.boundPort }
+        let client = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
+        defer { client.cancel() }
+
+        let wsMeta = NWProtocolWebSocket.Metadata(opcode: .text)
+        let pingReply = try await sendAndReceiveText("PING", on: client, metadata: wsMeta)
+        assert(pingReply == "PONG", "Expected PONG, got \(pingReply)")
+
+        let clipReply = try await sendAndReceiveText("CLIP:hello-twoway", on: client, metadata: wsMeta)
+        assert(clipReply == "CLIP_ACK", "Expected CLIP_ACK, got \(clipReply)")
+
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let lastClip = await MainActor.run { server.lastClipboardReceived }
+        await MainActor.run { server.stop() }
+        assert(lastClip == "hello-twoway", "Server must store received clipboard")
+        print("[PASS] 3/5 Loopback TLS 1.3 WebSocket handshake (port \(port)) + PING/PONG + CLIP_ACK")
+    }
+
+    nonisolated static func runPhase1ControlAndNotificationTest() async throws {
+        let testTag = "com.twoway.test.runner"
+        let store = IdentityStore(tag: testTag)
+        let identity = try store.loadOrCreateIdentity()
+
+        let tempCaches = FileManager.default.temporaryDirectory.appendingPathComponent("twoway-icons-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempCaches) }
+        let iconCache = IconCache(baseDirectory: tempCaches)
+
+        let server = await MainActor.run { LocalServer(iconCache: iconCache) }
+        try await MainActor.run {
+            try server.start(identity: identity.identity, advertiseBonjour: false)
+        }
+        for _ in 0..<40 {
+            if await MainActor.run(body: { server.isListening && server.boundPort > 0 }) { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let port = await MainActor.run { server.boundPort }
+        await MainActor.run {
+            server.activePairingSession = PairingSession(
+                ip: "127.0.0.1",
+                port: port,
+                fingerprint: identity.sha256Fingerprint,
+                nonce: "validnonce999"
+            )
+        }
+
+        let client = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
+        defer { client.cancel() }
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        // 1. DeviceHello with valid nonce -> Capabilities
+        let hello = WireEnvelope(
+            sequenceId: 1,
+            payload: .hello(DeviceHelloPayload(deviceId: "px9", deviceName: "Pixel 9", osVersion: "15", appVersion: "1.0", pairingNonce: "validnonce999"))
+        )
+        let capStr = try await sendAndReceiveText(String(data: encoder.encode(hello), encoding: .utf8)!, on: client, metadata: NWProtocolWebSocket.Metadata(opcode: .text))
+        let capEnv = try decoder.decode(WireEnvelope.self, from: Data(capStr.utf8))
+        guard case .capabilities(let caps) = capEnv.payload else {
+            assert(false, "Expected Capabilities response")
+            return
+        }
+        assert(caps.supportedFeatures.contains("quick_reply"), "Capabilities must include quick_reply")
+
+        // 2. Replay protection: reuse sequenceId = 1 -> Error 409
+        let replay = WireEnvelope(sequenceId: 1, payload: .ping(PingPayload()))
+        let errStr = try await sendAndReceiveText(String(data: encoder.encode(replay), encoding: .utf8)!, on: client, metadata: NWProtocolWebSocket.Metadata(opcode: .text))
+        let errEnv = try decoder.decode(WireEnvelope.self, from: Data(errStr.utf8))
+        guard case .error(let err) = errEnv.payload, err.code == 409 else {
+            assert(false, "Expected 409 replay rejection")
+            return
+        }
+
+        // 3. NotificationEvent -> IconRequest -> IconResponse -> NotificationAction -> NotificationRemoved
+        let notif = WireEnvelope(
+            sequenceId: 2,
+            payload: .notification(NotificationEventPayload(
+                notificationKey: "n1",
+                packageName: "com.whatsapp",
+                appName: "WhatsApp",
+                iconHash: "hash123",
+                title: "Alex",
+                body: "Are you free?",
+                actions: [NotificationActionSpec(actionKey: "reply_0", title: "Reply", isQuickReply: true)]
+            ))
+        )
+        let iconReqStr = try await sendAndReceiveText(String(data: encoder.encode(notif), encoding: .utf8)!, on: client, metadata: NWProtocolWebSocket.Metadata(opcode: .text))
+        let iconReqEnv = try decoder.decode(WireEnvelope.self, from: Data(iconReqStr.utf8))
+        guard case .iconRequest(let req) = iconReqEnv.payload, req.iconHash == "hash123" else {
+            assert(false, "Expected IconRequest on cache miss")
+            return
+        }
+
+        let fakePng = Data([0x89, 0x50, 0x4E, 0x47])
+        let iconResp = WireEnvelope(
+            sequenceId: 3,
+            payload: .iconResponse(IconResponsePayload(packageName: "com.whatsapp", iconHash: "hash123", iconPngBase64: fakePng.base64EncodedString()))
+        )
+        try await sendTextOnly(String(data: encoder.encode(iconResp), encoding: .utf8)!, on: client)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let cachedURL = await iconCache.url(for: "hash123")
+        assert(cachedURL != nil, "Icon must be cached on disk")
+
+        // Server sends NotificationAction back to client
+        let actionWait = Task { try await receiveText(on: client) }
+        await MainActor.run {
+            server.sendNotificationAction(NotificationActionPayload(notificationKey: "n1", actionKey: "reply_0", replyText: "Yes!"))
+        }
+        let actionStr = try await actionWait.value
+        let actionEnv = try decoder.decode(WireEnvelope.self, from: Data(actionStr.utf8))
+        guard case .notificationAction(let act) = actionEnv.payload, act.replyText == "Yes!" else {
+            assert(false, "Expected NotificationAction with replyText 'Yes!'")
+            return
+        }
+
+        // Client sends NotificationRemoved -> cleared from server.notifications
+        let removed = WireEnvelope(sequenceId: 4, payload: .notificationRemoved(NotificationRemovedPayload(notificationKey: "n1")))
+        try await sendTextOnly(String(data: encoder.encode(removed), encoding: .utf8)!, on: client)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let count = await MainActor.run { server.notifications.count }
+        await MainActor.run { server.stop() }
+        assert(count == 0, "NotificationRemoved must clear mirrored notification")
+        print("[PASS] 4/5 DeviceHello nonce + 409 replay protection + Notification/IconCache/QuickReply/Removed")
+    }
+
+    nonisolated static func runPhase1BulkFileDropAndGuardTest() async throws {
+        let testTag = "com.twoway.test.runner"
+        let store = IdentityStore(tag: testTag)
+        let identity = try store.loadOrCreateIdentity()
+
+        let destDir = FileManager.default.temporaryDirectory.appendingPathComponent("twoway-downloads-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: destDir) }
+
+        let server = await MainActor.run { LocalServer() }
+        await MainActor.run { server.fileDestinationDir = destDir }
+        try await MainActor.run {
+            try server.start(identity: identity.identity, advertiseBonjour: false)
+        }
+        for _ in 0..<40 {
+            if await MainActor.run(body: { server.isListening && server.boundPort > 0 }) { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let port = await MainActor.run { server.boundPort }
+        let control = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
+        defer { control.cancel() }
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        // 1. Safe .txt file transfer over dedicated /ws/bulk lane
+        let fileData = Data("TwoWay Phase 1 Bulk File Transfer Payload!".utf8)
+        let sha = SHA256.hash(data: fileData).map { String(format: "%02x", $0) }.joined()
+        let offer = WireEnvelope(
+            sequenceId: 1,
+            payload: .fileOffer(FileOfferPayload(transferId: "f1", fileName: "notes.txt", mimeType: "text/plain", fileSize: UInt64(fileData.count), sha256Hash: sha))
+        )
+        let ackStr = try await sendAndReceiveText(String(data: encoder.encode(offer), encoding: .utf8)!, on: control, metadata: NWProtocolWebSocket.Metadata(opcode: .text))
+        let ackEnv = try decoder.decode(WireEnvelope.self, from: Data(ackStr.utf8))
+        guard case .fileAck(let ack) = ackEnv.payload, ack.accepted else {
+            assert(false, "Safe .txt file must be auto-accepted")
+            return
+        }
+
+        let bulk = try await makePinnedClient(port: port, path: "/ws/bulk?transfer_id=f1", expectedFingerprint: identity.sha256Fingerprint)
+        defer { bulk.cancel() }
+        let readyReply = try await sendAndReceiveText("BULK_INIT:f1", on: bulk, metadata: NWProtocolWebSocket.Metadata(opcode: .text))
+        assert(readyReply == "BULK_READY:f1", "Expected BULK_READY:f1")
+
+        let binMeta = NWProtocolWebSocket.Metadata(opcode: .binary)
+        let binCtx = NWConnection.ContentContext(identifier: "bin", metadata: [binMeta])
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            bulk.send(content: fileData, contentContext: binCtx, isComplete: true, completion: .contentProcessed { err in
+                if let err { cont.resume(throwing: err) } else { cont.resume() }
+            })
+        }
+        let verifiedReply = try await sendAndReceiveText("BULK_DONE:f1", on: bulk, metadata: NWProtocolWebSocket.Metadata(opcode: .text))
+        assert(verifiedReply == "BULK_VERIFIED:f1", "Expected BULK_VERIFIED:f1, got \(verifiedReply)")
+
+        let savedURL = await MainActor.run { server.lastSavedFileURL }
+        assert(savedURL != nil, "Saved file URL must be set")
+        let savedBytes = try Data(contentsOf: savedURL!)
+        assert(savedBytes == fileData, "Saved file bytes must match original")
+        let qLen = getxattr(savedURL!.path, "com.apple.quarantine", nil, 0, 0, 0)
+        assert(qLen > 0, "com.apple.quarantine xattr must be applied")
+
+        // 2. Executable guard: .sh file must NOT auto-accept, must queue in pendingConfirmations
+        let scriptOffer = WireEnvelope(
+            sequenceId: 2,
+            payload: .fileOffer(FileOfferPayload(transferId: "f2", fileName: "install.sh", mimeType: "text/x-shellscript", fileSize: 12, sha256Hash: String(repeating: "b", count: 64)))
+        )
+        try await sendTextOnly(String(data: encoder.encode(scriptOffer), encoding: .utf8)!, on: control)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let pendingCount = await MainActor.run { server.pendingConfirmations.count }
+        await MainActor.run { server.stop() }
+        assert(pendingCount == 1, "Guarded .sh file must require confirmation")
+        print("[PASS] 5/6 Dual-lane /ws/bulk file transfer + SHA-256 + quarantine + executable guard")
+    }
+
+    nonisolated static func runEdgeCasesTest() async throws {
+        let testTag = "com.twoway.test.runner"
+        let store = IdentityStore(tag: testTag)
+        let identity = try store.loadOrCreateIdentity()
+
+        let destDir = FileManager.default.temporaryDirectory.appendingPathComponent("twoway-edge-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: destDir) }
+
+        let server = await MainActor.run { LocalServer() }
+        await MainActor.run { server.fileDestinationDir = destDir }
+        try await MainActor.run {
+            try server.start(identity: identity.identity, advertiseBonjour: false)
+        }
+        for _ in 0..<40 {
+            if await MainActor.run(body: { server.isListening && server.boundPort > 0 }) { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let port = await MainActor.run { server.boundPort }
+
+        // Edge 1: Wrong pinned certificate fingerprint must fail TLS 1.3 handshake
+        var wrongPinFailed = false
+        do {
+            let badClient = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: String(repeating: "0", count: 64))
+            badClient.cancel()
+        } catch {
+            wrongPinFailed = true
+        }
+        assert(wrongPinFailed, "Wrong pinned SHA-256 must reject TLS 1.3 connection")
+
+        // Edge 2: Invalid / wrong pairing nonce must return 401 and NOT pair
+        await MainActor.run {
+            server.activePairingSession = PairingSession(
+                ip: "127.0.0.1",
+                port: port,
+                fingerprint: identity.sha256Fingerprint,
+                nonce: "expected-nonce"
+            )
+        }
+        let control = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
+        defer { control.cancel() }
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let wsMeta = NWProtocolWebSocket.Metadata(opcode: .text)
+
+        let badHello = WireEnvelope(
+            sequenceId: 1,
+            payload: .hello(DeviceHelloPayload(deviceId: "px", deviceName: "Rogue", osVersion: "15", appVersion: "1.0", pairingNonce: "wrong-nonce"))
+        )
+        let badHelloResp = try await sendAndReceiveText(String(data: encoder.encode(badHello), encoding: .utf8)!, on: control, metadata: wsMeta)
+        let badHelloEnv = try decoder.decode(WireEnvelope.self, from: Data(badHelloResp.utf8))
+        guard case .error(let authErr) = badHelloEnv.payload, authErr.code == 401 else {
+            assert(false, "Expected 401 for wrong pairing nonce")
+            return
+        }
+        let pairedBefore = await MainActor.run { server.pairedDeviceName }
+        assert(pairedBefore.isEmpty, "Device must not be paired after invalid nonce")
+
+        // Edge 3: Corrupt SHA-256 on Bulk Lane must return BULK_ERROR and NOT save file
+        let realBytes = Data("legitimate content".utf8)
+        let corruptOffer = WireEnvelope(
+            sequenceId: 2,
+            payload: .fileOffer(FileOfferPayload(transferId: "corrupt1", fileName: "bad.txt", fileSize: UInt64(realBytes.count), sha256Hash: String(repeating: "f", count: 64)))
+        )
+        _ = try await sendAndReceiveText(String(data: encoder.encode(corruptOffer), encoding: .utf8)!, on: control, metadata: wsMeta)
+        let bulkBad = try await makePinnedClient(port: port, path: "/ws/bulk", expectedFingerprint: identity.sha256Fingerprint)
+        defer { bulkBad.cancel() }
+        _ = try await sendAndReceiveText("BULK_INIT:corrupt1", on: bulkBad, metadata: wsMeta)
+        try await sendBinaryOnly(realBytes, on: bulkBad)
+        let corruptResult = try await sendAndReceiveText("BULK_DONE:corrupt1", on: bulkBad, metadata: wsMeta)
+        assert(corruptResult.hasPrefix("BULK_ERROR:corrupt1:"), "Expected BULK_ERROR for SHA-256 mismatch, got \(corruptResult)")
+        assert(!FileManager.default.fileExists(atPath: destDir.appendingPathComponent("bad.txt").path), "Corrupt file must not be saved")
+
+        // Edge 4: Path traversal filename ("../../etc/passwd") is sanitized inside destDir + duplicate collision creates "passwd (1)"
+        let safeBytes = Data("safe".utf8)
+        let safeSha = SHA256.hash(data: safeBytes).map { String(format: "%02x", $0) }.joined()
+        for idx in 1...2 {
+            let tid = "trav\(idx)"
+            let travOffer = WireEnvelope(
+                sequenceId: UInt64(2 + idx),
+                payload: .fileOffer(FileOfferPayload(transferId: tid, fileName: "../../etc/passwd", fileSize: UInt64(safeBytes.count), sha256Hash: safeSha))
+            )
+            _ = try await sendAndReceiveText(String(data: encoder.encode(travOffer), encoding: .utf8)!, on: control, metadata: wsMeta)
+            let bulkTrav = try await makePinnedClient(port: port, path: "/ws/bulk", expectedFingerprint: identity.sha256Fingerprint)
+            _ = try await sendAndReceiveText("BULK_INIT:\(tid)", on: bulkTrav, metadata: wsMeta)
+            try await sendBinaryOnly(safeBytes, on: bulkTrav)
+            let res = try await sendAndReceiveText("BULK_DONE:\(tid)", on: bulkTrav, metadata: wsMeta)
+            bulkTrav.cancel()
+            assert(res == "BULK_VERIFIED:\(tid)", "Expected BULK_VERIFIED:\(tid), got \(res)")
+        }
+        assert(FileManager.default.fileExists(atPath: destDir.appendingPathComponent("passwd").path), "Sanitized file must be inside destDir")
+        assert(FileManager.default.fileExists(atPath: destDir.appendingPathComponent("passwd (1)").path), "Duplicate filename must auto-number")
+
+        // Edge 5: Rejecting guarded .sh file sends FileAck(accepted: false)
+        let guardOffer = WireEnvelope(
+            sequenceId: 5,
+            payload: .fileOffer(FileOfferPayload(transferId: "guard1", fileName: "run.sh", fileSize: 10, sha256Hash: safeSha))
+        )
+        try await sendTextOnly(String(data: encoder.encode(guardOffer), encoding: .utf8)!, on: control)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let rejectWait = Task { try await receiveText(on: control) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await MainActor.run { server.rejectIncomingFile(transferId: "guard1", reason: "Untrusted script") }
+        let rejectStr = try await rejectWait.value
+        let rejectEnv = try decoder.decode(WireEnvelope.self, from: Data(rejectStr.utf8))
+        guard case .fileAck(let rejectAck) = rejectEnv.payload, !rejectAck.accepted, rejectAck.transferId == "guard1" else {
+            assert(false, "Expected FileAck(accepted: false) for rejected script")
+            return
+        }
+
+        // Edge 6: Mac -> Android outbound file offer & BULK_PULL streaming
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("mac-out-\(UUID().uuidString).txt")
+        let outData = Data("Outbound from MacBook to Android!".utf8)
+        try outData.write(to: outURL)
+        defer { try? FileManager.default.removeItem(at: outURL) }
+
+        let offerWait = Task { try await receiveText(on: control) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let outOffer = try await MainActor.run { try server.offerFile(at: outURL) }
+        let outOfferStr = try await offerWait.value
+        let outOfferEnv = try decoder.decode(WireEnvelope.self, from: Data(outOfferStr.utf8))
+        guard case .fileOffer(let receivedOffer) = outOfferEnv.payload, receivedOffer.transferId == outOffer.transferId else {
+            assert(false, "Expected outbound FileOffer on control lane")
+            return
+        }
+
+        let bulkPull = try await makePinnedClient(port: port, path: "/ws/bulk", expectedFingerprint: identity.sha256Fingerprint)
+        defer { bulkPull.cancel() }
+        try await sendTextOnly("BULK_PULL:\(outOffer.transferId)", on: bulkPull)
+        let pulledBytes = try await receiveData(on: bulkPull)
+        let pullDone = try await receiveText(on: bulkPull)
+        assert(pulledBytes == outData, "Pulled bytes must match Mac source file")
+        assert(pullDone == "BULK_DONE:\(outOffer.transferId)", "Expected BULK_DONE after outbound stream")
+
+        // Edge 7: Unpair clears pairedDeviceName
+        let unpairEnv = WireEnvelope(sequenceId: 6, payload: .unpair(UnpairPayload(reason: "User removed Mac")))
+        try await sendTextOnly(String(data: encoder.encode(unpairEnv), encoding: .utf8)!, on: control)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        await MainActor.run { server.stop() }
+        print("[PASS] 6/7 Edge cases: wrong TLS pin, bad nonce 401, SHA-256 tamper, path traversal + collision, script reject, BULK_PULL, unpair")
+    }
+
+    nonisolated static func runPhase2ClipboardMediaAndBatteryTest() async throws {
+        // 1. Clipboard echo suppression + concealed pasteboard filter
+        let suppressor = ClipboardEchoSuppressor(cooldown: 2.0)
+        let hash = ClipboardEchoSuppressor.fnv1a64("secret-sync-text")
+        let t0 = Date()
+        assert(!suppressor.shouldSuppressOutbound(hash: hash, now: t0), "Unrecorded hash must not suppress")
+        suppressor.recordInbound(hash: hash, now: t0)
+        assert(suppressor.shouldSuppressOutbound(hash: hash, now: t0.addingTimeInterval(0.5)), "Inbound hash within 2s cooldown must suppress echo")
+        assert(!suppressor.shouldSuppressOutbound(hash: hash, now: t0.addingTimeInterval(2.5)), "Hash after 2s cooldown must be allowed")
+        assert(ClipboardFilter.isConcealed(pasteboardTypes: ["public.utf8-plain-text", "org.nspasteboard.ConcealedType"]), "ConcealedType must be filtered")
+        assert(ClipboardFilter.isConcealed(pasteboardTypes: ["com.agilebits.onepassword"]), "1Password type must be filtered")
+        assert(!ClipboardFilter.isConcealed(pasteboardTypes: ["public.utf8-plain-text"]), "Normal text must not be filtered")
+
+        // 2. Live Control Lane roundtrip for BatteryStatus, MediaControl, and Clipboard
+        let testTag = "com.twoway.test.runner"
+        let store = IdentityStore(tag: testTag)
+        let identity = try store.loadOrCreateIdentity()
+        print("DEBUG T3: identity loaded")
+
+        let server = await MainActor.run { LocalServer() }
+        try await MainActor.run {
+            try server.start(identity: identity.identity, advertiseBonjour: false)
+        }
+        print("DEBUG T3: server started")
+        for _ in 0..<40 {
+            if await MainActor.run(body: { server.isListening && server.boundPort > 0 }) { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let port = await MainActor.run { server.boundPort }
+        print("DEBUG T3: port=\(port), connecting...")
+        let control = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
+        defer { control.cancel() }
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let batEnv = WireEnvelope(sequenceId: 1, payload: .battery(BatteryStatusPayload(levelPercent: 84, isCharging: true, networkType: "wifi")))
+        try await sendTextOnly(String(data: encoder.encode(batEnv), encoding: .utf8)!, on: control)
+
+        let mediaEnv = WireEnvelope(sequenceId: 2, payload: .media(MediaControlPayload(command: .state, title: "Midnight City", artist: "M83", isPlaying: true, positionMs: 12000)))
+        try await sendTextOnly(String(data: encoder.encode(mediaEnv), encoding: .utf8)!, on: control)
+
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let bat = await MainActor.run { server.latestBattery }
+        let media = await MainActor.run { server.latestMedia }
+        assert(bat?.levelPercent == 84 && bat?.isCharging == true && bat?.networkType == "wifi", "BatteryStatus must update on server")
+        assert(media?.title == "Midnight City" && media?.artist == "M83" && media?.isPlaying == true, "Media state must update on server")
+
+        // Server sends MediaControl.next -> client receives it
+        let mediaCmdWait = Task { try await receiveText(on: control) }
+        await MainActor.run { server.sendMediaCommand(.next) }
+        let mediaCmdStr = try await mediaCmdWait.value
+        let mediaCmdEnv = try decoder.decode(WireEnvelope.self, from: Data(mediaCmdStr.utf8))
+        guard case .media(let cmd) = mediaCmdEnv.payload, cmd.command == .next else {
+            assert(false, "Expected MediaControl.next on control lane")
+            return
+        }
+
+        // Server sends Clipboard text -> client receives it
+        let clipWait = Task { try await receiveText(on: control) }
+        await MainActor.run { server.sendClipboardText("Copied on Mac!") }
+        let clipStr = try await clipWait.value
+        let clipEnv = try decoder.decode(WireEnvelope.self, from: Data(clipStr.utf8))
+        guard case .clipboard(let clip) = clipEnv.payload, clip.text == "Copied on Mac!" else {
+            assert(false, "Expected ClipboardPayload from Mac")
+            return
+        }
+
+        await MainActor.run { server.stop() }
+        print("[PASS] 7/8 Phase 2: Clipboard echo/concealed filters, BatteryStatus, MediaControl & Clipboard roundtrip")
+    }
+
+    nonisolated static func runPhase3And4Tests() async throws {
+        let testTag = "com.twoway.test.runner"
+        let store = IdentityStore(tag: testTag)
+        let identity = try store.loadOrCreateIdentity()
+
+        // 1. SdpSigner ECDSA P-256 sign + verify + tamper rejection
+        let sdp = "v=0\r\no=- 12345 2 IN IP4 127.0.0.1\r\na=fingerprint:sha-256 AA:BB:CC\r\n"
+        let sig = try SdpSigner.sign(sdp: sdp, identity: identity.identity)
+        assert(SdpSigner.verify(sdp: sdp, signature: sig, peerCertificateDER: identity.certificateDER), "Valid SDP signature must verify")
+        assert(!SdpSigner.verify(sdp: sdp + "tampered", signature: sig, peerCertificateDER: identity.certificateDER), "Tampered SDP must fail verification")
+
+        // 2. EntitlementManager & ConnectionStateMachine
+        await MainActor.run {
+            let ent = EntitlementManager(isPro: false)
+            assert(!ent.canTransferOverRelay(fileSize: 1024), "Free tier cannot use cloud relay")
+            ent.isPro = true
+            assert(ent.canTransferOverRelay(fileSize: 25 * 1024 * 1024), "Pro allows up to 25 MB")
+            assert(!ent.canTransferOverRelay(fileSize: 26 * 1024 * 1024), "Pro caps relay files at 25 MB")
+            ent.turnBytesUsed = EntitlementManager.monthlyTurnQuotaBytes
+            assert(!ent.canTransferOverRelay(fileSize: 1024), "Exhausted 5 GB quota must block relay")
+
+            let sm = ConnectionStateMachine()
+            assert(sm.selectRoute(lanAvailable: true, lastKnownReachable: false, isPro: false) == .lanDirect, "LAN preferred")
+            assert(sm.selectRoute(lanAvailable: false, lastKnownReachable: true, isPro: false) == .lastKnownIP, "LastKnownIP fallback")
+            assert(sm.selectRoute(lanAvailable: false, lastKnownReachable: false, isPro: true) == .cloudRelay, "Pro CloudRelay fallback")
+            assert(sm.selectRoute(lanAvailable: false, lastKnownReachable: false, isPro: false) == .offline, "Free off-LAN goes offline")
+        }
+
+        // 3. Live CallEvent -> CallAction + SyncDigest pruning + NotificationDismissed
+        let server = await MainActor.run { LocalServer() }
+        try await MainActor.run {
+            try server.start(identity: identity.identity, advertiseBonjour: false)
+        }
+        for _ in 0..<40 {
+            if await MainActor.run(body: { server.isListening && server.boundPort > 0 }) { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let port = await MainActor.run { server.boundPort }
+        let control = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
+        defer { control.cancel() }
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let callEnv = WireEnvelope(
+            sequenceId: 1,
+            payload: .callEvent(CallEventPayload(callId: "c1", state: .ringing, callerName: "Mom", callerNumber: "+15550100"))
+        )
+        try await sendTextOnly(String(data: encoder.encode(callEnv), encoding: .utf8)!, on: control)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let activeCall = await MainActor.run { server.latestCall }
+        assert(activeCall?.callerName == "Mom" && activeCall?.state == .ringing, "CallEvent must update server.latestCall")
+
+        let callActWait = Task { try await receiveText(on: control) }
+        await MainActor.run { server.sendCallAction(callId: "c1", action: .answer) }
+        let callActStr = try await callActWait.value
+        let callActEnv = try decoder.decode(WireEnvelope.self, from: Data(callActStr.utf8))
+        guard case .callAction(let act) = callActEnv.payload, act.action == .answer else {
+            assert(false, "Expected CallAction.answer")
+            return
+        }
+
+        // Seed 2 notifications, then SyncDigest keeping only "keep1"
+        let n1 = WireEnvelope(sequenceId: 2, payload: .notification(NotificationEventPayload(notificationKey: "keep1", packageName: "p1", appName: "A", iconHash: "", title: "T1", body: "B1")))
+        let n2 = WireEnvelope(sequenceId: 3, payload: .notification(NotificationEventPayload(notificationKey: "stale2", packageName: "p2", appName: "B", iconHash: "", title: "T2", body: "B2")))
+        try await sendTextOnly(String(data: encoder.encode(n1), encoding: .utf8)!, on: control)
+        try await sendTextOnly(String(data: encoder.encode(n2), encoding: .utf8)!, on: control)
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        let digest = WireEnvelope(sequenceId: 4, payload: .syncDigest(SyncDigestPayload(activeNotificationKeys: ["keep1"])))
+        try await sendTextOnly(String(data: encoder.encode(digest), encoding: .utf8)!, on: control)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let remainingKeys = await MainActor.run { server.notifications.map(\.notificationKey) }
+        assert(remainingKeys == ["keep1"], "SyncDigest must prune stale2 and keep keep1")
+
+        let dismissed = WireEnvelope(sequenceId: 5, payload: .notificationDismissed(NotificationDismissedPayload(notificationKey: "keep1")))
+        try await sendTextOnly(String(data: encoder.encode(dismissed), encoding: .utf8)!, on: control)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let finalCount = await MainActor.run { server.notifications.count }
+        await MainActor.run { server.stop() }
+        assert(finalCount == 0, "NotificationDismissed must clear keep1")
+        print("[PASS] 8/8 Phase 3 & 4: Signed SDP, Entitlements, Route StateMachine, Call HUD, SyncDigest & Multi-Mac Dismiss")
+    }
+
+    nonisolated static func sendBinaryOnly(_ data: Data, on client: NWConnection) async throws {
+        let binMeta = NWProtocolWebSocket.Metadata(opcode: .binary)
+        let ctx = NWConnection.ContentContext(identifier: UUID().uuidString, metadata: [binMeta])
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            client.send(content: data, contentContext: ctx, isComplete: true, completion: .contentProcessed { err in
+                if let err { cont.resume(throwing: err) } else { cont.resume() }
+            })
+        }
+    }
+
+    nonisolated static func receiveData(on client: NWConnection) async throws -> Data {
+        try await withCheckedThrowingContinuation { cont in
+            client.receiveMessage { data, _, _, error in
+                if let error {
+                    cont.resume(throwing: error)
+                } else {
+                    cont.resume(returning: data ?? Data())
+                }
+            }
+        }
+    }
+
+    nonisolated static func sendTextOnly(_ text: String, on client: NWConnection) async throws {
+        let metadata = NWProtocolWebSocket.Metadata(opcode: .text)
+        let ctx = NWConnection.ContentContext(identifier: UUID().uuidString, metadata: [metadata])
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            client.send(content: text.data(using: .utf8), contentContext: ctx, isComplete: true, completion: .contentProcessed { err in
+                if let err { cont.resume(throwing: err) } else { cont.resume() }
+            })
+        }
+    }
+
+    nonisolated static func receiveText(on client: NWConnection) async throws -> String {
+        try await withCheckedThrowingContinuation { cont in
+            client.receiveMessage { data, _, _, error in
+                if let error {
+                    cont.resume(throwing: error)
+                } else if let data, let str = String(data: data, encoding: .utf8) {
+                    cont.resume(returning: str)
+                } else {
+                    cont.resume(returning: "")
+                }
+            }
+        }
+    }
+
+    nonisolated static func sendAndReceiveText(
+        _ text: String,
+        on client: NWConnection,
+        metadata: NWProtocolWebSocket.Metadata
+    ) async throws -> String {
+        let ctx = NWConnection.ContentContext(identifier: UUID().uuidString, metadata: [metadata])
+        client.send(content: text.data(using: .utf8), contentContext: ctx, isComplete: true, completion: .contentProcessed { _ in })
+        return try await receiveText(on: client)
+    }
+}

@@ -1,0 +1,581 @@
+import Foundation
+import Network
+import Security
+import CryptoKit
+
+@MainActor
+public final class LocalServer: ObservableObject {
+    @Published public private(set) var isListening = false
+    @Published public private(set) var boundPort: UInt16 = 0
+    @Published public private(set) var connectedClients: Int = 0
+    @Published public private(set) var logs: [String] = []
+    @Published public private(set) var lastClipboardReceived: String = ""
+    @Published public private(set) var notifications: [NotificationEventPayload] = []
+    @Published public private(set) var pendingConfirmations: [PendingIncomingTransfer] = []
+    @Published public private(set) var lastSavedFileURL: URL?
+    @Published public private(set) var pairedDeviceName: String = ""
+    @Published public private(set) var latestMedia: MediaControlPayload?
+    @Published public private(set) var latestBattery: BatteryStatusPayload?
+    @Published public private(set) var latestCall: CallEventPayload?
+
+    public var activePairingSession: PairingSession?
+    public let iconCache: IconCache
+    public let notificationManager: MacNotificationManager
+    public let clipboardWatcher = MacClipboardWatcher()
+    public var fileDestinationDir: URL?
+
+    private var listener: NWListener?
+    private var controlConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var primaryControlConnection: NWConnection?
+    private var lastSequenceIds: [ObjectIdentifier: UInt64] = [:]
+    private var outboundSequenceId: UInt64 = 0
+
+    // Incoming file transfers (Android -> Mac)
+    private var incomingOffers: [String: FileOfferPayload] = [:]
+    private var activeWriters: [String: IncomingFileWriter] = [:]
+    private var bulkStreamTransferIds: [ObjectIdentifier: String] = [:]
+
+    // Outgoing file transfers (Mac -> Android)
+    private var outgoingFiles: [String: URL] = [:]
+
+    private let queue = DispatchQueue(label: "com.twoway.localserver")
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    public init(iconCache: IconCache = IconCache(), notificationManager: MacNotificationManager? = nil) {
+        self.iconCache = iconCache
+        self.notificationManager = notificationManager ?? MacNotificationManager()
+        self.notificationManager.onActionTriggered = { [weak self] action in
+            self?.sendNotificationAction(action)
+        }
+        self.clipboardWatcher.onTextCopied = { [weak self] text, hash in
+            self?.sendClipboardText(text, hash: hash)
+        }
+        self.clipboardWatcher.onSmallImageCopied = { [weak self] png, hash in
+            self?.sendClipboardSmallImage(png, hash: hash)
+        }
+        self.clipboardWatcher.onLargeImageCopied = { [weak self] png in
+            self?.sendClipboardLargeImage(png)
+        }
+    }
+
+    public func start(identity: SecIdentity, advertiseBonjour: Bool = true) throws {
+        stop()
+
+        let tlsOptions = NWProtocolTLS.Options()
+        let secOptions = tlsOptions.securityProtocolOptions
+        if let secIdentity = sec_identity_create(identity) {
+            sec_protocol_options_set_local_identity(secOptions, secIdentity)
+        }
+        sec_protocol_options_set_min_tls_protocol_version(secOptions, .TLSv13)
+        sec_protocol_options_set_max_tls_protocol_version(secOptions, .TLSv13)
+
+        let wsOptions = NWProtocolWebSocket.Options()
+        wsOptions.autoReplyPing = true
+        wsOptions.maximumMessageSize = 16 * 1024 * 1024
+
+        let params = NWParameters(tls: tlsOptions)
+        params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
+        params.allowLocalEndpointReuse = true
+
+        let listener = try NWListener(using: params, on: .any)
+        if advertiseBonjour {
+            listener.service = NWListener.Service(name: Host.current().localizedName ?? "TwoWay Mac", type: "_twoway._tcp")
+        }
+
+        listener.stateUpdateHandler = { [weak self] state in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    self.isListening = true
+                    self.boundPort = listener.port?.rawValue ?? 0
+                    self.appendLog("NWListener ready on dynamic port \(self.boundPort) (TLS 1.3 + WebSocket)")
+                case .failed(let error):
+                    self.isListening = false
+                    self.appendLog("NWListener failed: \(error.localizedDescription)")
+                case .cancelled:
+                    self.isListening = false
+                    self.appendLog("NWListener cancelled")
+                default:
+                    break
+                }
+            }
+        }
+
+        listener.newConnectionHandler = { [weak self] connection in
+            Task { @MainActor [weak self] in
+                self?.handleNewConnection(connection)
+            }
+        }
+
+        listener.start(queue: queue)
+        self.listener = listener
+    }
+
+    public func stop() {
+        for conn in controlConnections.values {
+            conn.cancel()
+        }
+        controlConnections.removeAll()
+        primaryControlConnection = nil
+        lastSequenceIds.removeAll()
+        for writer in activeWriters.values {
+            writer.abort()
+        }
+        activeWriters.removeAll()
+        incomingOffers.removeAll()
+        bulkStreamTransferIds.removeAll()
+        outgoingFiles.removeAll()
+        pendingConfirmations.removeAll()
+        connectedClients = 0
+        listener?.cancel()
+        listener = nil
+        isListening = false
+        boundPort = 0
+    }
+
+    // MARK: - Public Actions (Mac -> Android)
+
+    public func sendNotificationAction(_ action: NotificationActionPayload) {
+        guard let conn = primaryControlConnection else { return }
+        sendEnvelope(.notificationAction(action), on: conn)
+        appendLog("Sent NotificationAction (\(action.actionKey)) for \(action.notificationKey)")
+    }
+
+    public func sendClipboardText(_ text: String, hash: UInt64? = nil) {
+        guard let conn = primaryControlConnection else { return }
+        let h = hash ?? ClipboardEchoSuppressor.fnv1a64(text)
+        sendEnvelope(.clipboard(ClipboardPayload(text: text, contentHash: h)), on: conn)
+        appendLog("Sent Mac clipboard (\(text.count) chars)")
+    }
+
+    public func sendClipboardSmallImage(_ pngData: Data, hash: UInt64? = nil) {
+        guard let conn = primaryControlConnection else { return }
+        let h = hash ?? ClipboardEchoSuppressor.fnv1a64(pngData)
+        sendEnvelope(.clipboard(ClipboardPayload(text: "", imagePngBase64: pngData.base64EncodedString(), contentHash: h)), on: conn)
+        appendLog("Sent Mac clipboard image (\(pngData.count) bytes)")
+    }
+
+    public func sendClipboardLargeImage(_ pngData: Data) {
+        guard let conn = primaryControlConnection else { return }
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("twoway-clip-\(UUID().uuidString).png")
+        do {
+            try pngData.write(to: tempURL)
+            let sha = SHA256.hash(data: pngData).map { String(format: "%02x", $0) }.joined()
+            let offer = FileOfferPayload(
+                fileName: "clipboard.png",
+                mimeType: "image/png",
+                fileSize: UInt64(pngData.count),
+                sha256Hash: sha,
+                isClipboardImage: true
+            )
+            outgoingFiles[offer.transferId] = tempURL
+            sendEnvelope(.fileOffer(offer), on: conn)
+            appendLog("Offered large clipboard image via Bulk Lane (\(pngData.count) bytes)")
+        } catch {
+            appendLog("Failed to stage clipboard image: \(error.localizedDescription)")
+        }
+    }
+
+    public func sendMediaCommand(_ command: MediaControlPayload.Command) {
+        guard let conn = primaryControlConnection else { return }
+        sendEnvelope(.media(MediaControlPayload(command: command)), on: conn)
+        appendLog("Sent Media command: \(command.rawValue)")
+    }
+
+    public func sendCallAction(callId: String, action: CallActionPayload.Action) {
+        guard let conn = primaryControlConnection else { return }
+        sendEnvelope(.callAction(CallActionPayload(callId: callId, action: action)), on: conn)
+        appendLog("Sent CallAction \(action.rawValue) for \(callId)")
+        if action == .decline {
+            latestCall = nil
+        }
+    }
+
+    public func acceptIncomingFile(transferId: String) {
+        pendingConfirmations.removeAll { $0.id == transferId }
+        guard let offer = incomingOffers[transferId], let conn = primaryControlConnection else { return }
+        do {
+            let writer = try IncomingFileWriter(offer: offer, destinationDir: fileDestinationDir)
+            activeWriters[transferId] = writer
+            sendEnvelope(.fileAck(FileAckPayload(transferId: transferId, accepted: true)), on: conn)
+            appendLog("Accepted file \(offer.fileName) (\(offer.fileSize) bytes)")
+        } catch {
+            sendEnvelope(.fileAck(FileAckPayload(transferId: transferId, accepted: false, rejectReason: error.localizedDescription)), on: conn)
+            appendLog("Failed to prepare writer for \(offer.fileName): \(error.localizedDescription)")
+        }
+    }
+
+    public func rejectIncomingFile(transferId: String, reason: String = "Rejected by user") {
+        pendingConfirmations.removeAll { $0.id == transferId }
+        incomingOffers.removeValue(forKey: transferId)
+        guard let conn = primaryControlConnection else { return }
+        sendEnvelope(.fileAck(FileAckPayload(transferId: transferId, accepted: false, rejectReason: reason)), on: conn)
+        appendLog("Rejected incoming file \(transferId): \(reason)")
+    }
+
+    @discardableResult
+    public func offerFile(at url: URL) throws -> FileOfferPayload {
+        guard let conn = primaryControlConnection else {
+            throw NSError(domain: "TwoWay", code: -1, userInfo: [NSLocalizedDescriptionKey: "No connected Android device"])
+        }
+        let data = try Data(contentsOf: url)
+        let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let offer = FileOfferPayload(
+            fileName: url.lastPathComponent,
+            fileSize: UInt64(data.count),
+            sha256Hash: sha
+        )
+        outgoingFiles[offer.transferId] = url
+        sendEnvelope(.fileOffer(offer), on: conn)
+        appendLog("Offered file \(offer.fileName) (\(offer.fileSize) bytes) id=\(offer.transferId)")
+        return offer
+    }
+
+    // MARK: - Connection Lifecycle
+
+    private func handleNewConnection(_ connection: NWConnection) {
+        let id = ObjectIdentifier(connection)
+        controlConnections[id] = connection
+        if primaryControlConnection == nil {
+            primaryControlConnection = connection
+        }
+        connectedClients = controlConnections.count
+        appendLog("Incoming connection from \(connection.endpoint)")
+
+        connection.stateUpdateHandler = { [weak self] state in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    self.appendLog("TLS 1.3 WebSocket handshake succeeded")
+                    self.receiveNext(on: connection)
+                case .waiting(let err):
+                    self.appendLog("Connection waiting: \(err.localizedDescription)")
+                case .failed(let err):
+                    self.appendLog("Connection failed: \(err.localizedDescription)")
+                    self.cleanupConnection(id)
+                case .cancelled:
+                    self.cleanupConnection(id)
+                default:
+                    break
+                }
+            }
+        }
+        connection.start(queue: queue)
+    }
+
+    private func cleanupConnection(_ id: ObjectIdentifier) {
+        controlConnections.removeValue(forKey: id)
+        lastSequenceIds.removeValue(forKey: id)
+        if let transferId = bulkStreamTransferIds.removeValue(forKey: id) {
+            activeWriters.removeValue(forKey: transferId)?.abort()
+        }
+        if let primary = primaryControlConnection, ObjectIdentifier(primary) == id {
+            primaryControlConnection = controlConnections.values.first
+        }
+        connectedClients = controlConnections.count
+    }
+
+    private nonisolated func receiveNext(on connection: NWConnection) {
+        connection.receiveMessage { [weak self] content, context, _, error in
+            if let error {
+                Task { @MainActor [weak self] in
+                    self?.appendLog("Receive error: \(error.localizedDescription)")
+                }
+                return
+            }
+
+            let isBinary = context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
+                .flatMap { $0 as? NWProtocolWebSocket.Metadata }?
+                .opcode == .binary
+
+            if let data = content, !data.isEmpty {
+                Task { @MainActor [weak self] in
+                    if isBinary {
+                        self?.handleIncomingBinary(data, on: connection)
+                    } else if let text = String(data: data, encoding: .utf8) {
+                        self?.handleIncomingText(text, data: data, on: connection)
+                    }
+                }
+            }
+
+            if connection.state == .ready {
+                self?.receiveNext(on: connection)
+            }
+        }
+    }
+
+    // MARK: - Message Routing
+
+    private func handleIncomingText(_ text: String, data: Data, on connection: NWConnection) {
+        // Legacy Phase 0 plain-text spike commands
+        if text == "PING" {
+            sendText("PONG", on: connection)
+            return
+        }
+        if text.hasPrefix("CLIP:") {
+            let clip = String(text.dropFirst(5))
+            lastClipboardReceived = clip
+            sendText("CLIP_ACK", on: connection)
+            return
+        }
+
+        // Phase 1 Bulk Lane control frames
+        if text.hasPrefix("BULK_INIT:") {
+            let transferId = String(text.dropFirst("BULK_INIT:".count))
+            let connId = ObjectIdentifier(connection)
+            // Detach from control count since this is a dedicated bulk socket
+            controlConnections.removeValue(forKey: connId)
+            if let primary = primaryControlConnection, ObjectIdentifier(primary) == connId {
+                primaryControlConnection = controlConnections.values.first
+            }
+            connectedClients = controlConnections.count
+            bulkStreamTransferIds[connId] = transferId
+            sendText("BULK_READY:\(transferId)", on: connection)
+            return
+        }
+
+        if text.hasPrefix("BULK_DONE:") {
+            let transferId = String(text.dropFirst("BULK_DONE:".count))
+            finalizeIncomingTransfer(transferId: transferId, on: connection)
+            return
+        }
+
+        if text.hasPrefix("BULK_PULL:") {
+            let transferId = String(text.dropFirst("BULK_PULL:".count))
+            let connId = ObjectIdentifier(connection)
+            controlConnections.removeValue(forKey: connId)
+            if let primary = primaryControlConnection, ObjectIdentifier(primary) == connId {
+                primaryControlConnection = controlConnections.values.first
+            }
+            connectedClients = controlConnections.count
+            streamOutgoingFile(transferId: transferId, on: connection)
+            return
+        }
+
+        // Typed WireEnvelope JSON
+        guard let envelope = try? decoder.decode(WireEnvelope.self, from: data) else {
+            appendLog("Received unrecognized frame: \(text.prefix(120))")
+            return
+        }
+
+        // Replay protection via monotonically increasing session sequenceId
+        let connId = ObjectIdentifier(connection)
+        if let lastSeq = lastSequenceIds[connId], envelope.sequenceId <= lastSeq {
+            appendLog("Replay rejected: seq=\(envelope.sequenceId) <= last=\(lastSeq)")
+            sendEnvelope(.error(ErrorPayload(code: 409, message: "Replay sequence rejected")), on: connection)
+            return
+        }
+        lastSequenceIds[connId] = envelope.sequenceId
+
+        routePayload(envelope.payload, on: connection)
+    }
+
+    private func routePayload(_ payload: WirePayload, on connection: NWConnection) {
+        switch payload {
+        case .ping(let ping):
+            sendEnvelope(.pong(PongPayload(sentAt: ping.sentAt)), on: connection)
+
+        case .hello(let hello):
+            if let session = activePairingSession, !hello.pairingNonce.isEmpty {
+                guard session.isNonceValid(hello.pairingNonce) else {
+                    sendEnvelope(.error(ErrorPayload(code: 401, message: "Invalid or expired pairing nonce")), on: connection)
+                    appendLog("Pairing nonce rejected for \(hello.deviceName)")
+                    return
+                }
+                activePairingSession = nil
+            }
+            pairedDeviceName = hello.deviceName
+            sendEnvelope(.capabilities(CapabilitiesPayload(supportedFeatures: ["notifications", "quick_reply", "file_drop", "clipboard"])), on: connection)
+            appendLog("DeviceHello accepted: \(hello.deviceName) (\(hello.osVersion))")
+
+        case .notification(let event):
+            handleNotificationEvent(event, on: connection)
+
+        case .notificationRemoved(let removed):
+            notifications.removeAll { $0.notificationKey == removed.notificationKey }
+            notificationManager.remove(notificationKey: removed.notificationKey)
+            appendLog("Notification removed on phone: \(removed.notificationKey)")
+
+        case .iconResponse(let iconResp):
+            if let pngData = Data(base64Encoded: iconResp.iconPngBase64) {
+                Task {
+                    let url = try? await iconCache.store(pngData: pngData, for: iconResp.iconHash)
+                    await MainActor.run {
+                        self.appendLog("Cached icon for \(iconResp.packageName) (\(pngData.count) bytes)")
+                        if let latest = self.notifications.first(where: { $0.iconHash == iconResp.iconHash }) {
+                            self.notificationManager.present(latest, iconURL: url)
+                        }
+                    }
+                }
+            }
+
+        case .clipboard(let clip):
+            if !clip.text.isEmpty {
+                lastClipboardReceived = clip.text
+                clipboardWatcher.applyInboundText(clip.text, hash: clip.contentHash)
+                appendLog("Clipboard received (\(clip.text.count) chars)")
+            } else if let b64 = clip.imagePngBase64, let png = Data(base64Encoded: b64) {
+                clipboardWatcher.applyInboundImage(png)
+                appendLog("Clipboard image received (\(png.count) bytes)")
+            }
+
+        case .media(let media):
+            latestMedia = media
+            appendLog("Now Playing: \(media.title) — \(media.artist) (\(media.isPlaying ? "Playing" : "Paused"))")
+
+        case .battery(let battery):
+            latestBattery = battery
+            appendLog("Battery: \(battery.levelPercent)% \(battery.isCharging ? "⚡" : "") (\(battery.networkType))")
+
+        case .callEvent(let call):
+            latestCall = call.state == .ended ? nil : call
+            appendLog("Call [\(call.state.rawValue)]: \(call.callerName) \(call.callerNumber)")
+
+        case .syncDigest(let digest):
+            let activeSet = Set(digest.activeNotificationKeys)
+            let before = notifications.count
+            notifications.removeAll { !activeSet.contains($0.notificationKey) }
+            if notifications.count != before {
+                appendLog("SyncDigest pruned \(before - notifications.count) stale notifications")
+            }
+
+        case .notificationDismissed(let dismissed):
+            notifications.removeAll { $0.notificationKey == dismissed.notificationKey }
+            notificationManager.remove(notificationKey: dismissed.notificationKey)
+            appendLog("Notification dismissed on another Mac: \(dismissed.notificationKey)")
+
+        case .fileOffer(let offer):
+            incomingOffers[offer.transferId] = offer
+            if FileGuard.requiresExecutableConfirmation(fileName: offer.fileName) {
+                pendingConfirmations.append(PendingIncomingTransfer(offer: offer, requiresConfirmation: true))
+                appendLog("Guarded file \(offer.fileName) awaiting user confirmation")
+            } else {
+                acceptIncomingFile(transferId: offer.transferId)
+            }
+
+        case .fileAck(let ack):
+            if !ack.accepted {
+                outgoingFiles.removeValue(forKey: ack.transferId)
+                appendLog("Outgoing file \(ack.transferId) rejected: \(ack.rejectReason)")
+            } else {
+                appendLog("Outgoing file \(ack.transferId) accepted by Android")
+            }
+
+        case .unpair(let unpair):
+            appendLog("Peer unpaired: \(unpair.reason)")
+            pairedDeviceName = ""
+            connection.cancel()
+
+        default:
+            break
+        }
+    }
+
+    private func handleNotificationEvent(_ event: NotificationEventPayload, on connection: NWConnection) {
+        notifications.removeAll { $0.notificationKey == event.notificationKey }
+        notifications.insert(event, at: 0)
+        if notifications.count > 50 {
+            notifications.removeLast(notifications.count - 50)
+        }
+        appendLog("Notification [\(event.appName)]: \(event.title)")
+
+        Task {
+            let cachedURL = await iconCache.url(for: event.iconHash)
+            await MainActor.run {
+                if cachedURL == nil && !event.iconHash.isEmpty {
+                    self.sendEnvelope(.iconRequest(IconRequestPayload(packageName: event.packageName, iconHash: event.iconHash)), on: connection)
+                }
+                self.notificationManager.present(event, iconURL: cachedURL)
+            }
+        }
+    }
+
+    private func handleIncomingBinary(_ data: Data, on connection: NWConnection) {
+        let connId = ObjectIdentifier(connection)
+        guard let transferId = bulkStreamTransferIds[connId],
+              let writer = activeWriters[transferId] else {
+            return
+        }
+        do {
+            try writer.appendChunk(data)
+        } catch {
+            writer.abort()
+            activeWriters.removeValue(forKey: transferId)
+            appendLog("Bulk write failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func finalizeIncomingTransfer(transferId: String, on connection: NWConnection) {
+        guard let writer = activeWriters.removeValue(forKey: transferId) else { return }
+        incomingOffers.removeValue(forKey: transferId)
+        do {
+            let savedURL = try writer.finalize()
+            if writer.offer.isClipboardImage, let pngData = try? Data(contentsOf: savedURL) {
+                clipboardWatcher.applyInboundImage(pngData)
+                try? FileManager.default.removeItem(at: savedURL)
+                appendLog("Applied bulk clipboard image to Mac pasteboard (\(pngData.count) bytes)")
+            } else {
+                lastSavedFileURL = savedURL
+                appendLog("Saved & verified file: \(savedURL.lastPathComponent)")
+            }
+            sendText("BULK_VERIFIED:\(transferId)", on: connection)
+        } catch {
+            sendText("BULK_ERROR:\(transferId):\(error.localizedDescription)", on: connection)
+            appendLog("File verification failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func streamOutgoingFile(transferId: String, on connection: NWConnection) {
+        guard let url = outgoingFiles.removeValue(forKey: transferId),
+              let data = try? Data(contentsOf: url) else {
+            sendText("BULK_ERROR:\(transferId):File not found", on: connection)
+            return
+        }
+
+        let chunkSize = 64 * 1024
+        var offset = 0
+        while offset < data.count {
+            let end = min(offset + chunkSize, data.count)
+            let chunk = data.subdata(in: offset..<end)
+            let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
+            let ctx = NWConnection.ContentContext(identifier: "bulkChunk", metadata: [meta])
+            connection.send(content: chunk, contentContext: ctx, isComplete: true, completion: .idempotent)
+            offset = end
+        }
+        sendText("BULK_DONE:\(transferId)", on: connection)
+        appendLog("Streamed outgoing file \(url.lastPathComponent) (\(data.count) bytes)")
+    }
+
+    // MARK: - Outbound Helpers
+
+    public func sendEnvelope(_ payload: WirePayload, on connection: NWConnection) {
+        outboundSequenceId += 1
+        let env = WireEnvelope(sequenceId: outboundSequenceId, payload: payload)
+        guard let data = try? encoder.encode(env),
+              let text = String(data: data, encoding: .utf8) else { return }
+        sendText(text, on: connection)
+    }
+
+    public func sendText(_ text: String, on connection: NWConnection) {
+        let metadata = NWProtocolWebSocket.Metadata(opcode: .text)
+        let context = NWConnection.ContentContext(identifier: "wsText", metadata: [metadata])
+        connection.send(content: text.data(using: .utf8), contentContext: context, isComplete: true, completion: .contentProcessed { [weak self] err in
+            if let err {
+                Task { @MainActor [weak self] in
+                    self?.appendLog("Send error: \(err.localizedDescription)")
+                }
+            }
+        })
+    }
+
+    private func appendLog(_ line: String) {
+        let ts = ISO8601DateFormatter().string(from: Date())
+        logs.append("[\(ts)] \(line)")
+        if logs.count > 100 {
+            logs.removeFirst(logs.count - 100)
+        }
+    }
+}

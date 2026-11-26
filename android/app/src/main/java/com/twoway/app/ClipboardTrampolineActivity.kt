@@ -1,0 +1,55 @@
+package com.twoway.app
+
+import android.app.Activity
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Bundle
+import android.os.SystemClock
+
+object SpikeState {
+    var onClipboardCaptured: ((text: String, latencyMs: Long) -> Unit)? = null
+    var onServiceStatus: ((String) -> Unit)? = null
+    var getCachedIconBase64: ((packageName: String, iconHash: String) -> String?)? = null
+    var onExecuteNotificationAction: ((notificationKey: String, actionKey: String, replyText: String) -> Unit)? = null
+    var onMediaCommand: ((command: String) -> Unit)? = null
+    var onCallAction: ((callId: String, action: String) -> Unit)? = null
+    val clipboardEchoSuppressor = ClipboardEchoSuppressor()
+}
+
+class ClipboardTrampolineActivity : Activity() {
+    private var startTimeMs: Long = 0L
+    private var captured = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        startTimeMs = SystemClock.elapsedRealtime()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || captured) return
+        captured = true
+
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = clipboard.primaryClip
+        val text = if (clip != null && clip.itemCount > 0) {
+            clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
+        } else {
+            ""
+        }
+        val latency = SystemClock.elapsedRealtime() - startTimeMs
+
+        if (SensitiveClipboardFilter.isSensitive(clip?.description, text)) {
+            SpikeState.onServiceStatus?.invoke("Skipped sensitive clipboard content")
+        } else if (text.isNotEmpty()) {
+            val hash = ClipboardEchoSuppressor.fnv1a64(text)
+            if (!SpikeState.clipboardEchoSuppressor.shouldSuppressOutbound(hash)) {
+                SpikeState.onClipboardCaptured?.invoke(text, latency)
+                ConnectionHub.activeClient?.sendClipboardText(text, hash)
+            }
+        }
+
+        finish()
+        overridePendingTransition(0, 0)
+    }
+}

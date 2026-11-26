@@ -1,0 +1,329 @@
+import Foundation
+
+public struct WireEnvelope: Codable, Sendable {
+    public let messageId: String
+    public let sequenceId: UInt64
+    public let timestamp: Int64
+    public let payload: WirePayload
+
+    public init(
+        messageId: String = UUID().uuidString,
+        sequenceId: UInt64,
+        timestamp: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        payload: WirePayload
+    ) {
+        self.messageId = messageId
+        self.sequenceId = sequenceId
+        self.timestamp = timestamp
+        self.payload = payload
+    }
+}
+
+public enum WirePayload: Codable, Sendable {
+    case ping(PingPayload)
+    case pong(PongPayload)
+    case hello(DeviceHelloPayload)
+    case capabilities(CapabilitiesPayload)
+    case notification(NotificationEventPayload)
+    case notificationAction(NotificationActionPayload)
+    case notificationRemoved(NotificationRemovedPayload)
+    case notificationDismissed(NotificationDismissedPayload)
+    case iconRequest(IconRequestPayload)
+    case iconResponse(IconResponsePayload)
+    case clipboard(ClipboardPayload)
+    case media(MediaControlPayload)
+    case battery(BatteryStatusPayload)
+    case fileOffer(FileOfferPayload)
+    case fileAck(FileAckPayload)
+    case callEvent(CallEventPayload)
+    case callAction(CallActionPayload)
+    case syncDigest(SyncDigestPayload)
+    case unpair(UnpairPayload)
+    case error(ErrorPayload)
+}
+
+public struct PingPayload: Codable, Sendable {
+    public let sentAt: Int64
+    public init(sentAt: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) { self.sentAt = sentAt }
+}
+
+public struct PongPayload: Codable, Sendable {
+    public let sentAt: Int64
+    public init(sentAt: Int64) { self.sentAt = sentAt }
+}
+
+public struct DeviceHelloPayload: Codable, Sendable {
+    public let deviceId: String
+    public let deviceName: String
+    public let osVersion: String
+    public let appVersion: String
+    public let pairingNonce: String
+
+    public init(deviceId: String, deviceName: String, osVersion: String, appVersion: String, pairingNonce: String = "") {
+        self.deviceId = deviceId
+        self.deviceName = deviceName
+        self.osVersion = osVersion
+        self.appVersion = appVersion
+        self.pairingNonce = pairingNonce
+    }
+}
+
+public struct CapabilitiesPayload: Codable, Sendable {
+    public let protocolVersion: UInt32
+    public let supportedFeatures: [String]
+    public init(protocolVersion: UInt32 = 1, supportedFeatures: [String]) {
+        self.protocolVersion = protocolVersion
+        self.supportedFeatures = supportedFeatures
+    }
+}
+
+public struct NotificationActionSpec: Codable, Sendable, Identifiable {
+    public var id: String { actionKey }
+    public let actionKey: String
+    public let title: String
+    public let isQuickReply: Bool
+
+    public init(actionKey: String, title: String, isQuickReply: Bool) {
+        self.actionKey = actionKey
+        self.title = title
+        self.isQuickReply = isQuickReply
+    }
+}
+
+public struct NotificationEventPayload: Codable, Sendable, Identifiable {
+    public var id: String { notificationKey }
+    public let notificationKey: String
+    public let packageName: String
+    public let appName: String
+    public let iconHash: String
+    public let title: String
+    public let body: String
+    public let isSensitive: Bool
+    public let actions: [NotificationActionSpec]
+    public let postTime: Int64
+
+    public init(
+        notificationKey: String,
+        packageName: String,
+        appName: String,
+        iconHash: String,
+        title: String,
+        body: String,
+        isSensitive: Bool = false,
+        actions: [NotificationActionSpec] = [],
+        postTime: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        self.notificationKey = notificationKey
+        self.packageName = packageName
+        self.appName = appName
+        self.iconHash = iconHash
+        self.title = title
+        self.body = body
+        self.isSensitive = isSensitive
+        self.actions = actions
+        self.postTime = postTime
+    }
+}
+
+public struct NotificationActionPayload: Codable, Sendable {
+    public let notificationKey: String
+    public let actionKey: String
+    public let replyText: String
+
+    public init(notificationKey: String, actionKey: String, replyText: String = "") {
+        self.notificationKey = notificationKey
+        self.actionKey = actionKey
+        self.replyText = replyText
+    }
+}
+
+public struct NotificationRemovedPayload: Codable, Sendable {
+    public let notificationKey: String
+    public init(notificationKey: String) { self.notificationKey = notificationKey }
+}
+
+public struct NotificationDismissedPayload: Codable, Sendable {
+    public let notificationKey: String
+    public init(notificationKey: String) { self.notificationKey = notificationKey }
+}
+
+public struct IconRequestPayload: Codable, Sendable {
+    public let packageName: String
+    public let iconHash: String
+    public init(packageName: String, iconHash: String) {
+        self.packageName = packageName
+        self.iconHash = iconHash
+    }
+}
+
+public struct IconResponsePayload: Codable, Sendable {
+    public let packageName: String
+    public let iconHash: String
+    public let iconPngBase64: String
+    public init(packageName: String, iconHash: String, iconPngBase64: String) {
+        self.packageName = packageName
+        self.iconHash = iconHash
+        self.iconPngBase64 = iconPngBase64
+    }
+}
+
+public struct ClipboardPayload: Codable, Sendable {
+    public let text: String
+    public let imagePngBase64: String?
+    public let contentHash: UInt64
+
+    public init(text: String, imagePngBase64: String? = nil, contentHash: UInt64) {
+        self.text = text
+        self.imagePngBase64 = imagePngBase64
+        self.contentHash = contentHash
+    }
+}
+
+public struct MediaControlPayload: Codable, Sendable {
+    public enum Command: String, Codable, Sendable {
+        case play = "PLAY"
+        case pause = "PAUSE"
+        case next = "NEXT"
+        case previous = "PREVIOUS"
+        case seek = "SEEK"
+        case state = "STATE"
+    }
+
+    public let command: Command
+    public let title: String
+    public let artist: String
+    public let isPlaying: Bool
+    public let positionMs: Int64
+
+    public init(
+        command: Command = .state,
+        title: String = "",
+        artist: String = "",
+        isPlaying: Bool = false,
+        positionMs: Int64 = 0
+    ) {
+        self.command = command
+        self.title = title
+        self.artist = artist
+        self.isPlaying = isPlaying
+        self.positionMs = positionMs
+    }
+}
+
+public struct BatteryStatusPayload: Codable, Sendable {
+    public let levelPercent: UInt32
+    public let isCharging: Bool
+    public let networkType: String
+
+    public init(levelPercent: UInt32, isCharging: Bool, networkType: String) {
+        self.levelPercent = levelPercent
+        self.isCharging = isCharging
+        self.networkType = networkType
+    }
+}
+
+public struct FileOfferPayload: Codable, Sendable, Identifiable {
+    public var id: String { transferId }
+    public let transferId: String
+    public let fileName: String
+    public let mimeType: String
+    public let fileSize: UInt64
+    public let sha256Hash: String
+    public let isClipboardImage: Bool
+
+    public init(
+        transferId: String = UUID().uuidString,
+        fileName: String,
+        mimeType: String = "application/octet-stream",
+        fileSize: UInt64,
+        sha256Hash: String,
+        isClipboardImage: Bool = false
+    ) {
+        self.transferId = transferId
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.fileSize = fileSize
+        self.sha256Hash = sha256Hash
+        self.isClipboardImage = isClipboardImage
+    }
+}
+
+public struct FileAckPayload: Codable, Sendable {
+    public let transferId: String
+    public let accepted: Bool
+    public let rejectReason: String
+
+    public init(transferId: String, accepted: Bool, rejectReason: String = "") {
+        self.transferId = transferId
+        self.accepted = accepted
+        self.rejectReason = rejectReason
+    }
+}
+
+public struct UnpairPayload: Codable, Sendable {
+    public let reason: String
+    public init(reason: String) { self.reason = reason }
+}
+
+public struct ErrorPayload: Codable, Sendable {
+    public let code: UInt32
+    public let message: String
+    public init(code: UInt32, message: String) {
+        self.code = code
+        self.message = message
+    }
+}
+
+public struct CallEventPayload: Codable, Sendable, Identifiable {
+    public enum State: String, Codable, Sendable {
+        case ringing = "RINGING"
+        case active = "ACTIVE"
+        case ended = "ENDED"
+    }
+
+    public var id: String { callId }
+    public let callId: String
+    public let state: State
+    public let callerName: String
+    public let callerNumber: String
+    public let canAnswer: Bool
+    public let canDecline: Bool
+
+    public init(
+        callId: String,
+        state: State,
+        callerName: String,
+        callerNumber: String = "",
+        canAnswer: Bool = true,
+        canDecline: Bool = true
+    ) {
+        self.callId = callId
+        self.state = state
+        self.callerName = callerName
+        self.callerNumber = callerNumber
+        self.canAnswer = canAnswer
+        self.canDecline = canDecline
+    }
+}
+
+public struct CallActionPayload: Codable, Sendable {
+    public enum Action: String, Codable, Sendable {
+        case answer = "ANSWER"
+        case decline = "DECLINE"
+    }
+
+    public let callId: String
+    public let action: Action
+
+    public init(callId: String, action: Action) {
+        self.callId = callId
+        self.action = action
+    }
+}
+
+public struct SyncDigestPayload: Codable, Sendable {
+    public let activeNotificationKeys: [String]
+    public init(activeNotificationKeys: [String]) {
+        self.activeNotificationKeys = activeNotificationKeys
+    }
+}
