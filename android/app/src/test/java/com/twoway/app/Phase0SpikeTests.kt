@@ -113,7 +113,7 @@ class Phase0SpikeTests {
             assertEquals("PONG", received)
             assertEquals("TLSv1.3", tlsVersion)
         } finally {
-            server.shutdown()
+            runCatching { server.shutdown() }
         }
     }
 
