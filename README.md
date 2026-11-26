@@ -6,6 +6,17 @@ Built with **Swift / SwiftUI** on macOS and **Kotlin / Jetpack Compose** on Andr
 
 ---
 
+## Download
+
+| Platform | Requirement | Download |
+| :--- | :--- | :--- |
+| **macOS** (`TwoWay-v1.0.dmg`) | macOS 13.0+ (Ventura) | [Download from GitHub Releases](https://github.com/reveuse12/two-way/releases) |
+| **Android** (`app-release.apk` / Play Store) | Android 12+ (API 31+) | [Download APK from GitHub Releases](https://github.com/reveuse12/two-way/releases) *(Google Play link pending 14-day closed testing)* |
+
+> **Note:** Build the macOS DMG locally anytime with `./macos/scripts/package_dmg.sh` (outputs to `macos/dist/TwoWay-v1.0.dmg`), and build the Android APK from `android/` in Android Studio.
+
+---
+
 ## Architecture
 
 ```mermaid
