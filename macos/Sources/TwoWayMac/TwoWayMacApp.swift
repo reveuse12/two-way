@@ -88,6 +88,7 @@ final class LandingViewModel: ObservableObject {
     @Published var showLogs: Bool = false
     @Published var copiedURI: Bool = false
     @Published var launchAtLogin: Bool = false
+    @Published var dropTargetedDeviceId: String? = nil
 
     private let identityStore = IdentityStore()
     private var cancellables = Set<AnyCancellable>()
@@ -276,7 +277,11 @@ struct LandingView: View {
                                 onSyncClipboard: { vm.sendCurrentClipboard() },
                                 onRingPhone: { server.sendFindPhone(to: phone.id) },
                                 onSendLink: { vm.sendClipboardURL(to: phone.id) },
-                                onDisconnect: { server.disconnectPhone(deviceId: phone.id) }
+                                onDisconnect: { server.disconnectPhone(deviceId: phone.id) },
+                                isDropTargeted: Binding(
+                                    get: { vm.dropTargetedDeviceId == phone.id },
+                                    set: { vm.dropTargetedDeviceId = $0 ? phone.id : nil }
+                                )
                             )
                         }
 
@@ -550,8 +555,7 @@ private struct ConnectedPhoneCard: View {
     let onRingPhone: () -> Void
     let onSendLink: () -> Void
     let onDisconnect: () -> Void
-
-    @State private var isDropTargeted = false
+    @Binding var isDropTargeted: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
