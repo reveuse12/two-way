@@ -91,12 +91,13 @@ public final class IdentityStore: @unchecked Sendable {
         } else {
             try persistentKeychainURL()
         }
+        let pass = ephemeral ? "test" : "twoway"
         var kc: SecKeychain?
         if !ephemeral && FileManager.default.fileExists(atPath: url.path) {
-            let openStatus = SecKeychainOpen(url.path, &kc)
-            if openStatus == errSecSuccess, let opened = kc {
-                let unlockStatus = SecKeychainUnlock(opened, 6, "twoway", true)
-                if unlockStatus == errSecSuccess {
+            if (try? Self.runSecurity(["unlock-keychain", "-p", pass, url.path])) != nil,
+               (try? Self.runSecurity(["set-keychain-settings", url.path])) != nil {
+                let openStatus = SecKeychainOpen(url.path, &kc)
+                if openStatus == errSecSuccess, let opened = kc {
                     self.tempKeychain = opened
                     self.tempKeychainURL = url
                     return opened
@@ -105,15 +106,27 @@ public final class IdentityStore: @unchecked Sendable {
             try? FileManager.default.removeItem(at: url)
             kc = nil
         }
-        let pass = ephemeral ? "test" : "twoway"
-        let status = SecKeychainCreate(url.path, UInt32(pass.utf8.count), pass, false, nil, &kc)
-        guard status == errSecSuccess, let created = kc else {
-            throw IdentityError.keychainError(status)
+        try Self.runSecurity(["create-keychain", "-p", pass, url.path])
+        try Self.runSecurity(["set-keychain-settings", url.path])
+        try Self.runSecurity(["unlock-keychain", "-p", pass, url.path])
+        let openStatus = SecKeychainOpen(url.path, &kc)
+        guard openStatus == errSecSuccess, let created = kc else {
+            throw IdentityError.keychainError(openStatus)
         }
-        SecKeychainUnlock(created, UInt32(pass.utf8.count), pass, true)
         self.tempKeychain = created
         self.tempKeychainURL = url
         return created
+    }
+
+    private static func runSecurity(_ arguments: [String]) throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        proc.arguments = arguments
+        try proc.run()
+        proc.waitUntilExit()
+        if proc.terminationStatus != 0 {
+            throw IdentityError.keychainError(errSecIO)
+        }
     }
 
     private func loadExistingIdentity() throws -> DeviceIdentity? {
