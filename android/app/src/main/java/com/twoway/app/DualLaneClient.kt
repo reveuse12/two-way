@@ -98,6 +98,7 @@ class DualLaneClient(
                 isConnecting.set(false)
                 isReady = false
                 if (controlSocket === webSocket) controlSocket = null
+                SpikeState.onServiceStatus?.invoke("DISCONNECTED")
                 onLog("Control Lane failure: ${t.message}")
                 scheduleReconnect()
             }
@@ -106,6 +107,7 @@ class DualLaneClient(
                 isConnecting.set(false)
                 isReady = false
                 if (controlSocket === webSocket) controlSocket = null
+                SpikeState.onServiceStatus?.invoke("DISCONNECTED")
                 onLog("Control Lane closed: $code $reason")
                 if (code != 1000) {
                     scheduleReconnect()
@@ -227,6 +229,11 @@ class DualLaneClient(
                 val issuedToken = obj.optString("authToken")
                 if (issuedToken.isNotEmpty()) {
                     context?.let { PairedMacStore.saveAuthToken(it, issuedToken) }
+                }
+                val hostName = obj.optString("hostName")
+                if (hostName.isNotEmpty()) {
+                    context?.let { PairedMacStore.saveMacName(it, hostName) }
+                    SpikeState.onServiceStatus?.invoke("PAIRED_HOST:$hostName")
                 }
                 onLog("Paired! Capabilities: ${obj.optJSONArray("supportedFeatures")}")
                 SpikeState.onServiceStatus?.invoke("PAIRED")

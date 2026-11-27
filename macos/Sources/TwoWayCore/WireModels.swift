@@ -95,15 +95,22 @@ public struct CapabilitiesPayload: Codable, Sendable {
     public let protocolVersion: UInt32
     public let supportedFeatures: [String]
     public let authToken: String
+    public let hostName: String
 
     enum CodingKeys: String, CodingKey {
-        case protocolVersion, supportedFeatures, authToken
+        case protocolVersion, supportedFeatures, authToken, hostName
     }
 
-    public init(protocolVersion: UInt32 = 1, supportedFeatures: [String], authToken: String = "") {
+    public init(
+        protocolVersion: UInt32 = 1,
+        supportedFeatures: [String],
+        authToken: String = "",
+        hostName: String = ""
+    ) {
         self.protocolVersion = protocolVersion
         self.supportedFeatures = supportedFeatures
         self.authToken = authToken
+        self.hostName = hostName
     }
 
     public init(from decoder: Decoder) throws {
@@ -111,6 +118,7 @@ public struct CapabilitiesPayload: Codable, Sendable {
         protocolVersion = try c.decode(UInt32.self, forKey: .protocolVersion)
         supportedFeatures = try c.decode([String].self, forKey: .supportedFeatures)
         authToken = try c.decodeIfPresent(String.self, forKey: .authToken) ?? ""
+        hostName = try c.decodeIfPresent(String.self, forKey: .hostName) ?? ""
     }
 }
 

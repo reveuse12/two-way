@@ -594,7 +594,8 @@ public final class LocalServer: ObservableObject {
             }
             sendEnvelope(.capabilities(CapabilitiesPayload(
                 supportedFeatures: ["notifications", "quick_reply", "file_drop", "clipboard"],
-                authToken: issuedToken
+                authToken: issuedToken,
+                hostName: Host.current().localizedName ?? "TwoWay Mac"
             )), on: connection)
             appendLog("DeviceHello accepted: \(hello.deviceName) (\(hello.osVersion))")
 

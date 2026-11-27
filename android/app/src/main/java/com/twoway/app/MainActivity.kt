@@ -63,6 +63,7 @@ class MainActivity : ComponentActivity() {
     private var hasPostNotifState by mutableStateOf(false)
     private var isPairedState by mutableStateOf(false)
     private var pairedHostState by mutableStateOf("")
+    private var pairedMacNameState by mutableStateOf("")
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -87,16 +88,27 @@ class MainActivity : ComponentActivity() {
             addLog("Sent clipboard (${latency}ms): \"$text\"")
         }
         SpikeState.onServiceStatus = { status ->
-            if (status == "PAIRED") {
-                isPairedState = true
-                observer.start()
-            } else {
-                addLog(status)
+            when {
+                status == "PAIRED" -> {
+                    isPairedState = true
+                    observer.start()
+                }
+                status == "DISCONNECTED" -> {
+                    isPairedState = false
+                }
+                status.startsWith("PAIRED_HOST:") -> {
+                    pairedMacNameState = status.removePrefix("PAIRED_HOST:")
+                }
+                else -> addLog(status)
             }
         }
         SpikeState.onMediaCommand = { cmd -> observer.executeCommand(cmd) }
 
         refreshPermissionStates()
+        PairedMacStore.loadRecord(this)?.let { rec ->
+            pairedHostState = "${rec.ip}:${rec.port}"
+            pairedMacNameState = rec.macName
+        }
         handleDeepLink(intent)
 
         // Auto-reconnect if already paired earlier and no deep link provided
@@ -112,9 +124,15 @@ class MainActivity : ComponentActivity() {
                     logs = logsState,
                     isPaired = isPairedState,
                     pairedHost = pairedHostState,
+                    pairedMacName = pairedMacNameState,
                     hasNotificationAccess = hasNotifAccessState,
                     hasPostNotifications = hasPostNotifState,
                     onScanQr = { startQrScanner() },
+                    onReconnect = {
+                        PairedMacStore.load(this)?.let { saved ->
+                            connectWithParams(saved, saveOnConnect = false)
+                        }
+                    },
                     onRequestPostNotifications = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -149,7 +167,8 @@ class MainActivity : ComponentActivity() {
                         ConnectionHub.activeClient = null
                         isPairedState = false
                         pairedHostState = ""
-                        addLog("Disconnected from Mac")
+                        pairedMacNameState = ""
+                        addLog("Forgot paired MacBook")
                     }
                 )
             }
@@ -250,9 +269,11 @@ fun TwoWayLandingPage(
     logs: List<String>,
     isPaired: Boolean,
     pairedHost: String,
+    pairedMacName: String,
     hasNotificationAccess: Boolean,
     hasPostNotifications: Boolean,
     onScanQr: () -> Unit,
+    onReconnect: () -> Unit,
     onRequestPostNotifications: () -> Unit,
     onOpenNotificationAccess: () -> Unit,
     onOpenBatterySettings: () -> Unit,
@@ -370,21 +391,43 @@ fun TwoWayLandingPage(
                 border = BorderStroke(1.dp, Color(0xFFE2E8F0))
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (isPaired) {
+                    if (pairedHost.isNotEmpty()) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column {
-                                Text("Paired Mac", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text(pairedHost, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    if (isPaired) "Connected MacBook" else "Previously Paired MacBook",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isPaired) Color(0xFF059669) else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    pairedMacName.ifBlank { "MacBook" },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    if (isPaired) pairedHost else "$pairedHost • Offline (auto-connects on same Wi-Fi)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
-                            TextButton(onClick = onDisconnect) {
-                                Text("Disconnect", color = Color(0xFFDC2626))
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (!isPaired) {
+                                    TextButton(onClick = onReconnect) {
+                                        Text("Reconnect")
+                                    }
+                                }
+                                TextButton(onClick = onDisconnect) {
+                                    Text("Forget", color = Color(0xFFDC2626))
+                                }
                             }
                         }
-                    } else {
+                    }
+
+                    if (!isPaired) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 onClick = onScanQr,
