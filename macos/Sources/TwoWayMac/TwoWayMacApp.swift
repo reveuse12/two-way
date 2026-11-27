@@ -1,6 +1,7 @@
 import SwiftUI
 import TwoWayCore
 import AppKit
+import Combine
 
 @main
 struct TwoWayMacApp: App {
@@ -9,7 +10,7 @@ struct TwoWayMacApp: App {
 
     var body: some Scene {
         WindowGroup("TwoWay", id: "main") {
-            LandingView(vm: viewModel)
+            LandingView(vm: viewModel, server: viewModel.server)
                 .frame(minWidth: 560, minHeight: 620)
                 .onAppear {
                     viewModel.startIfNeeded()
@@ -73,9 +74,19 @@ final class LandingViewModel: ObservableObject {
     @Published var replyDrafts: [String: String] = [:]
     @Published var showPairingQR: Bool = true
     @Published var showLogs: Bool = false
+    @Published var copiedURI: Bool = false
 
     private let identityStore = IdentityStore()
+    private var cancellables = Set<AnyCancellable>()
     private var started = false
+
+    init() {
+        server.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+    }
 
     func startIfNeeded() {
         guard !started else { return }
@@ -116,6 +127,11 @@ final class LandingViewModel: ObservableObject {
     func copyPairURI() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(pairURI, forType: .string)
+        copiedURI = true
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            copiedURI = false
+        }
     }
 
     func sendCurrentClipboard() {
@@ -141,6 +157,7 @@ final class LandingViewModel: ObservableObject {
 
 struct LandingView: View {
     @ObservedObject var vm: LandingViewModel
+    @ObservedObject var server: LocalServer
 
     var body: some View {
         ScrollView {
@@ -164,11 +181,11 @@ struct LandingView: View {
 
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(!vm.server.connectedPhones.isEmpty ? Color.green : (vm.server.isListening ? Color.orange : Color.red))
+                            .fill(!server.connectedPhones.isEmpty ? Color.green : (server.isListening ? Color.orange : Color.red))
                             .frame(width: 8, height: 8)
-                        Text(!vm.server.connectedPhones.isEmpty
-                             ? "\(vm.server.connectedPhones.count) Connected"
-                             : (vm.server.isListening ? "Ready :\(vm.server.boundPort)" : "Offline"))
+                        Text(!server.connectedPhones.isEmpty
+                             ? "\(server.connectedPhones.count) Connected"
+                             : (server.isListening ? "Ready :\(server.boundPort)" : "Offline"))
                             .font(.caption.weight(.medium))
                     }
                     .padding(.horizontal, 10)
@@ -183,26 +200,50 @@ struct LandingView: View {
                         .font(.caption)
                 }
 
-                // Connected Devices Section
-                if !vm.server.connectedPhones.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
+                // Connected Devices Section (always visible)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
                         Text("Connected Devices")
                             .font(.headline)
-                        ForEach(Array(vm.server.connectedPhones.values)) { phone in
+                        Spacer()
+                        Text("\(server.connectedPhones.count)/\(server.maxConnectedPhones)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if server.connectedPhones.isEmpty {
+                        HStack(spacing: 12) {
+                            Image(systemName: "iphone.slash")
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("No Android device connected")
+                                    .font(.subheadline.weight(.medium))
+                                Text("Scan the QR code below or paste the Pair URI in TwoWay on Android.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }
+                        .padding(12)
+                        .background(.quaternary.opacity(0.25))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                    } else {
+                        ForEach(Array(server.connectedPhones.values)) { phone in
                             ConnectedPhoneCard(
                                 phone: phone,
-                                isSelected: vm.server.selectedDeviceId == phone.id,
-                                onSelect: { vm.server.selectPhone(phone.id) },
+                                isSelected: server.selectedDeviceId == phone.id,
+                                onSelect: { server.selectPhone(phone.id) },
                                 onSendFile: { vm.pickAndSendFile(to: phone.id) },
                                 onSyncClipboard: { vm.sendCurrentClipboard() },
-                                onDisconnect: { vm.server.disconnectPhone(deviceId: phone.id) }
+                                onDisconnect: { server.disconnectPhone(deviceId: phone.id) }
                             )
                         }
                     }
                 }
 
                 // Pairing QR Card (shown when disconnected or toggled open)
-                if vm.server.connectedPhones.isEmpty || vm.showPairingQR {
+                if server.connectedPhones.isEmpty || vm.showPairingQR {
                     HStack(alignment: .top, spacing: 18) {
                         Group {
                             if let qr = vm.qrImage {
@@ -226,13 +267,13 @@ struct LandingView: View {
                             Text("Open TwoWay on Android and tap \"Scan Mac QR Code\" on the same Wi-Fi.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Text("Local IP: \(PairingQR.localWiFiIPv4() ?? "Unavailable") • Port \(vm.server.boundPort)")
+                            Text("Local IP: \(PairingQR.localWiFiIPv4() ?? "Unavailable") • Port \(server.boundPort)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
 
                             HStack {
                                 Button("Refresh QR") { vm.refreshQR() }
-                                Button("Copy Pair URI") { vm.copyPairURI() }
+                                Button(vm.copiedURI ? "Copied!" : "Copy Pair URI") { vm.copyPairURI() }
                                     .disabled(vm.pairURI.isEmpty)
                             }
                             .padding(.top, 2)
