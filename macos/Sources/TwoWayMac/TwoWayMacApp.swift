@@ -2,6 +2,7 @@ import SwiftUI
 import TwoWayCore
 import AppKit
 import Combine
+import UserNotifications
 
 @main
 struct TwoWayMacApp: App {
@@ -10,7 +11,7 @@ struct TwoWayMacApp: App {
 
     var body: some Scene {
         WindowGroup("TwoWay", id: "main") {
-            LandingView(vm: viewModel, server: viewModel.server)
+            LandingView(vm: viewModel, server: viewModel.server, notifications: viewModel.server.notificationManager)
                 .frame(minWidth: 560, minHeight: 620)
                 .onAppear {
                     viewModel.startIfNeeded()
@@ -158,6 +159,7 @@ final class LandingViewModel: ObservableObject {
 struct LandingView: View {
     @ObservedObject var vm: LandingViewModel
     @ObservedObject var server: LocalServer
+    @ObservedObject var notifications: MacNotificationManager
 
     var body: some View {
         ScrollView {
@@ -350,8 +352,55 @@ struct LandingView: View {
 
                 // Mirrored Notifications
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Mirrored Notifications")
-                        .font(.headline)
+                    HStack {
+                        Text("Mirrored Notifications")
+                            .font(.headline)
+                        Spacer()
+                        Button("Test Banner") {
+                            notifications.sendTestNotification()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    if notifications.authorizationStatus == .denied {
+                        HStack {
+                            Text("macOS notifications are disabled for TwoWay. Enable them in System Settings to see Apple-style banners.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button("Open Settings") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(10)
+                        .background(.orange.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    } else if notifications.authorizationStatus == .notDetermined {
+                        HStack {
+                            Text("Allow macOS notifications so Android alerts pop up like native Apple banners.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Allow Notifications") {
+                                notifications.requestAuthorization()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                        .padding(10)
+                        .background(.quaternary.opacity(0.35))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    if let err = notifications.lastDeliveryError {
+                        Text("Notification error: \(err)")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                    }
                     if vm.server.notifications.isEmpty {
                         Text("Notifications from your phone will appear here.")
                             .font(.caption)

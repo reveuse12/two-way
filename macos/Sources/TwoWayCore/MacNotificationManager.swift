@@ -3,7 +3,11 @@ import Foundation
 
 @MainActor
 public final class MacNotificationManager: NSObject, ObservableObject {
+    @Published public private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
+    @Published public private(set) var lastDeliveryError: String?
+
     public var onActionTriggered: ((NotificationActionPayload) -> Void)?
+    public var onCallActionTriggered: ((String, CallActionPayload.Action) -> Void)?
     private var registeredCategories: Set<String> = []
     private let hasBundle = Bundle.main.bundleIdentifier != nil
 
@@ -11,12 +15,48 @@ public final class MacNotificationManager: NSObject, ObservableObject {
         super.init()
         if hasBundle {
             UNUserNotificationCenter.current().delegate = self
+            refreshAuthorizationStatus()
+        }
+    }
+
+    public func refreshAuthorizationStatus() {
+        guard hasBundle else { return }
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let status = settings.authorizationStatus
+            Task { @MainActor [weak self] in
+                self?.authorizationStatus = status
+            }
         }
     }
 
     public func requestAuthorization() {
         guard hasBundle else { return }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
+            Task { @MainActor [weak self] in
+                if let error {
+                    self?.lastDeliveryError = error.localizedDescription
+                } else if !granted {
+                    self?.lastDeliveryError = "Notifications permission not granted in System Settings"
+                } else {
+                    self?.lastDeliveryError = nil
+                }
+                self?.refreshAuthorizationStatus()
+            }
+        }
+    }
+
+    public func sendTestNotification() {
+        let sample = NotificationEventPayload(
+            notificationKey: "twoway-test-\(UUID().uuidString)",
+            packageName: "com.twoway.mac",
+            appName: "Messages",
+            iconHash: "",
+            title: "TwoWay Test",
+            body: "Your MacBook is ready to receive Android notifications.",
+            isSensitive: false,
+            actions: [NotificationActionSpec(actionKey: "reply_0", title: "Reply", isQuickReply: true)]
+        )
+        present(sample, iconURL: nil)
     }
 
     public func present(_ event: NotificationEventPayload, iconURL: URL?) {
@@ -53,23 +93,79 @@ public final class MacNotificationManager: NSObject, ObservableObject {
         }
 
         let content = UNMutableNotificationContent()
-        content.title = "\(event.appName) • \(event.title)"
+        content.title = event.appName.isEmpty ? event.title : event.appName
+        if !event.appName.isEmpty && !event.title.isEmpty {
+            content.subtitle = event.title
+        }
         content.body = event.isSensitive
             ? "[Sensitive notification: Content protected by Android]"
-            : event.body
+            : (event.body.isEmpty ? event.title : event.body)
+        content.sound = .default
+        content.threadIdentifier = "\(event.sourceDeviceId ?? "android"):\(event.packageName)"
+        content.interruptionLevel = .active
         content.categoryIdentifier = categoryId
         content.userInfo = ["notificationKey": event.notificationKey]
 
-        if let iconURL, let attachment = try? UNNotificationAttachment(
-            identifier: "app-icon-\(event.iconHash)",
-            url: iconURL,
-            options: nil
-        ) {
-            content.attachments = [attachment]
+        // Copy cached icon to a temp path because UNNotificationAttachment moves the file it receives
+        if let iconURL {
+            let tempIcon = FileManager.default.temporaryDirectory
+                .appendingPathComponent("twoway-notif-\(UUID().uuidString).png")
+            if (try? FileManager.default.copyItem(at: iconURL, to: tempIcon)) != nil,
+               let attachment = try? UNNotificationAttachment(
+                   identifier: "app-icon-\(event.iconHash)",
+                   url: tempIcon,
+                   options: nil
+               ) {
+                content.attachments = [attachment]
+            }
         }
 
         let request = UNNotificationRequest(
             identifier: event.notificationKey,
+            content: content,
+            trigger: nil
+        )
+        center.add(request) { error in
+            if let error {
+                Task { @MainActor [weak self] in
+                    self?.lastDeliveryError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func presentIncomingCall(_ call: CallEventPayload) {
+        guard hasBundle else { return }
+        let center = UNUserNotificationCenter.current()
+        let callCat = "twoway.incoming_call"
+        if !registeredCategories.contains(callCat) {
+            let answer = UNNotificationAction(identifier: "CALL_ANSWER", title: "Answer", options: [.foreground])
+            let decline = UNNotificationAction(identifier: "CALL_DECLINE", title: "Decline", options: [.destructive])
+            let category = UNNotificationCategory(
+                identifier: callCat,
+                actions: [answer, decline],
+                intentIdentifiers: [],
+                options: [.customDismissAction]
+            )
+            registeredCategories.insert(callCat)
+            center.getNotificationCategories { existing in
+                var updated = existing
+                updated.insert(category)
+                center.setNotificationCategories(updated)
+            }
+        }
+
+        let content = UNMutableNotificationContent()
+        content.title = "Incoming Call"
+        content.subtitle = call.callerName.isEmpty ? call.callerNumber : call.callerName
+        content.body = call.callerNumber.isEmpty ? "Ringing on Android" : call.callerNumber
+        content.sound = .default
+        content.interruptionLevel = .timeSensitive
+        content.categoryIdentifier = callCat
+        content.userInfo = ["callId": call.callId]
+
+        let request = UNNotificationRequest(
+            identifier: "call-\(call.callId)",
             content: content,
             trigger: nil
         )
@@ -93,9 +189,22 @@ extension MacNotificationManager: UNUserNotificationCenterDelegate {
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        let notifKey = response.notification.request.content.userInfo["notificationKey"] as? String
-            ?? response.notification.request.identifier
+        let userInfo = response.notification.request.content.userInfo
         let actionKey = response.actionIdentifier
+
+        if let callId = userInfo["callId"] as? String {
+            if actionKey == "CALL_ANSWER" || actionKey == "CALL_DECLINE" {
+                let callAction: CallActionPayload.Action = actionKey == "CALL_ANSWER" ? .answer : .decline
+                Task { @MainActor [weak self] in
+                    self?.onCallActionTriggered?(callId, callAction)
+                }
+            }
+            completionHandler()
+            return
+        }
+
+        let notifKey = userInfo["notificationKey"] as? String
+            ?? response.notification.request.identifier
         let replyText = (response as? UNTextInputNotificationResponse)?.userText ?? ""
 
         if actionKey != UNNotificationDefaultActionIdentifier {
@@ -116,6 +225,6 @@ extension MacNotificationManager: UNUserNotificationCenterDelegate {
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([.banner, .sound])
+        completionHandler([.banner, .list, .sound])
     }
 }

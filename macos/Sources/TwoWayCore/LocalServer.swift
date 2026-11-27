@@ -86,6 +86,9 @@ public final class LocalServer: ObservableObject {
         self.notificationManager.onActionTriggered = { [weak self] action in
             self?.sendNotificationAction(action)
         }
+        self.notificationManager.onCallActionTriggered = { [weak self] callId, action in
+            self?.sendCallAction(callId: callId, action: action)
+        }
         self.clipboardWatcher.onTextCopied = { [weak self] text, hash in
             self?.sendClipboardText(text, hash: hash)
         }
@@ -611,6 +614,11 @@ public final class LocalServer: ObservableObject {
                 }
             }
             latestCall = call.state == .ended ? nil : stamped
+            if call.state == .ringing {
+                notificationManager.presentIncomingCall(stamped)
+            } else {
+                notificationManager.remove(notificationKey: "call-\(call.callId)")
+            }
             appendLog("Call [\(call.state.rawValue)]: \(call.callerName) \(call.callerNumber)")
 
         case .syncDigest(let digest):
