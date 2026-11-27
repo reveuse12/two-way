@@ -91,6 +91,8 @@ final class LandingViewModel: ObservableObject {
         let session = PairingSession(ip: ip, port: server.boundPort, fingerprint: fingerprint)
         server.activePairingSession = session
         self.pairURI = session.uri
+        print("PAIR_URI: \(session.uri)")
+        fflush(stdout)
         if let cg = PairingQR.generateQRImage(from: session.uri, scale: 6.0) {
             self.qrImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         }
