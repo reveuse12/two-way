@@ -239,11 +239,34 @@ class Phase0SpikeTests {
         val digestJson = WireCodec.syncDigest(11, listOf("k1", "k2"))
         assertEquals("syncDigest", WireCodec.parsePayloadType(digestJson)!!.first)
 
-        // 6. ProcessTextHelper (ACTION_PROCESS_TEXT "Copy to Mac" selection menu)
+        // 6. ProcessTextHelper (ACTION_PROCESS_TEXT "Copy to Mac" selection menu) edge cases
         assertNull(ProcessTextHelper.prepareForSync(null))
         assertNull(ProcessTextHelper.prepareForSync(""))
-        val prepared = ProcessTextHelper.prepareForSync("https://github.com/reveuse12/two-way")
-        assertNotNull(prepared)
-        assertEquals("https://github.com/reveuse12/two-way", prepared!!.first)
+        assertNull(ProcessTextHelper.prepareForSync("   \n\t  "))
+        assertNull(ProcessTextHelper.prepareForSync("MyP@ssw0rd!9")) // Password heuristic skipped
+
+        val url = "https://github.com/reveuse12/two-way?tab=readme&x=1"
+        val preparedUrl = ProcessTextHelper.prepareForSync(url)
+        assertNotNull(preparedUrl)
+        assertEquals(url, preparedUrl!!.first)
+
+        // Multi-line + emoji preserved verbatim
+        val multi = "Hey 👋\nMeet at 5pm"
+        val preparedMulti = ProcessTextHelper.prepareForSync(multi)
+        assertNotNull(preparedMulti)
+        assertEquals(multi, preparedMulti!!.first)
+
+        // Large 50 KB payload hashes deterministically
+        val large = "A".repeat(50_000)
+        val p1 = ProcessTextHelper.prepareForSync(large)
+        val p2 = ProcessTextHelper.prepareForSync(large)
+        assertNotNull(p1)
+        assertEquals(p1!!.second, p2!!.second)
+
+        // Echo suppression cooldown after ProcessText records inbound hash
+        val suppressor = ClipboardEchoSuppressor(cooldownMs = 2000L)
+        suppressor.recordInbound(p1.second, nowMs = 5000L)
+        assertTrue(suppressor.shouldSuppressOutbound(p1.second, nowMs = 5500L))
+        assertFalse(suppressor.shouldSuppressOutbound(p1.second, nowMs = 7500L))
     }
 }

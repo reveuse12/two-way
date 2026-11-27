@@ -10,7 +10,7 @@ import android.widget.Toast
 
 object ProcessTextHelper {
     fun prepareForSync(rawText: CharSequence?): Pair<String, Long>? {
-        val text = rawText?.toString()?.takeIf { it.isNotEmpty() } ?: return null
+        val text = rawText?.toString()?.takeIf { it.isNotBlank() } ?: return null
         if (SensitiveClipboardFilter.isSensitive(null, text)) return null
         return text to ClipboardEchoSuppressor.fnv1a64(text)
     }
