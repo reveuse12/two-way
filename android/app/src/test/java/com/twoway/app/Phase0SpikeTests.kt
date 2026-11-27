@@ -238,5 +238,12 @@ class Phase0SpikeTests {
         assertEquals("callEvent", WireCodec.parsePayloadType(callJson)!!.first)
         val digestJson = WireCodec.syncDigest(11, listOf("k1", "k2"))
         assertEquals("syncDigest", WireCodec.parsePayloadType(digestJson)!!.first)
+
+        // 6. ProcessTextHelper (ACTION_PROCESS_TEXT "Copy to Mac" selection menu)
+        assertNull(ProcessTextHelper.prepareForSync(null))
+        assertNull(ProcessTextHelper.prepareForSync(""))
+        val prepared = ProcessTextHelper.prepareForSync("https://github.com/reveuse12/two-way")
+        assertNotNull(prepared)
+        assertEquals("https://github.com/reveuse12/two-way", prepared!!.first)
     }
 }

@@ -23,6 +23,21 @@
             </intent-filter>
         </activity>
 
+        <!-- Option 1: "Copy to Mac" right inside Android text selection menu -->
+        <activity
+            android:name=".ProcessTextClipboardActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:label="Copy to Mac"
+            android:theme="@style/Theme.TwoWay.Trampoline">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
         <!-- Spike 0.1: Transparent 1px Trampoline Activity for QS Tile / Notification Clipboard Read -->
         <activity
             android:name=".ClipboardTrampolineActivity"
