@@ -12,6 +12,7 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cd "$ROOT_DIR"
 swift build -c release
 cp "$ROOT_DIR/.build/release/TwoWayMac" "$APP_BUNDLE/Contents/MacOS/TwoWayMac"
+cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
 cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -24,6 +25,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <string>TwoWay</string>
     <key>CFBundleExecutable</key>
     <string>TwoWayMac</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleShortVersionString</key>
     <string>1.0.0</string>
     <key>CFBundleVersion</key>
