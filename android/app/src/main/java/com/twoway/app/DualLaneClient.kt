@@ -70,6 +70,7 @@ class DualLaneClient(
     fun sendNotification(event: NotificationEventPayload) {
         val ws = controlSocket ?: return
         ws.send(WireCodec.notificationEvent(outboundSeq.incrementAndGet(), event))
+        onLog("Sent notification: ${event.appName} - ${event.title}")
     }
 
     fun sendNotificationRemoved(notificationKey: String) {

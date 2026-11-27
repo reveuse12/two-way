@@ -7,7 +7,7 @@ public struct PairingSession: Sendable {
     public let nonce: String
     public let expiresAt: Date
 
-    public init(ip: String, port: UInt16, fingerprint: String, nonce: String = UUID().uuidString.replacingOccurrences(of: "-", with: ""), ttl: TimeInterval = 120) {
+    public init(ip: String, port: UInt16, fingerprint: String, nonce: String = UUID().uuidString.replacingOccurrences(of: "-", with: ""), ttl: TimeInterval = 600) {
         self.nonce = nonce
         self.expiresAt = Date().addingTimeInterval(ttl)
         var components = URLComponents()

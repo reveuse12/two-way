@@ -39,10 +39,13 @@ private val TwoWayMonochromeColors = lightColorScheme(
 class MainActivity : ComponentActivity() {
     private val logsState = mutableStateListOf<String>()
     private var mediaAndBatteryObserver: MediaAndBatteryObserver? = null
+    private var hasNotifAccessState by mutableStateOf(false)
+    private var hasPostNotifState by mutableStateOf(false)
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        refreshPermissionStates()
         addLog("POST_NOTIFICATIONS granted=$granted")
     }
 
@@ -74,20 +77,14 @@ class MainActivity : ComponentActivity() {
             observer.executeCommand(cmd)
         }
 
+        refreshPermissionStates()
+
         setContent {
             MaterialTheme(colorScheme = TwoWayMonochromeColors) {
-                val hasNotifListener = NotificationManagerCompat
-                    .getEnabledListenerPackages(this)
-                    .contains(packageName)
-                val hasPostNotif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
-                        PackageManager.PERMISSION_GRANTED
-                } else true
-
                 TwoWayLandingPage(
                     logs = logsState,
-                    hasNotificationAccess = hasNotifListener,
-                    hasPostNotifications = hasPostNotif,
+                    hasNotificationAccess = hasNotifAccessState,
+                    hasPostNotifications = hasPostNotifState,
                     onRequestPostNotifications = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -138,6 +135,23 @@ class MainActivity : ComponentActivity() {
         }
         val mime = contentResolver.getType(uri) ?: "application/octet-stream"
         ConnectionHub.activeClient?.sendFile(name, mime, bytes)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPermissionStates()
+    }
+
+    private fun refreshPermissionStates() {
+        hasNotifAccessState = NotificationManagerCompat
+            .getEnabledListenerPackages(this)
+            .contains(packageName)
+        hasPostNotifState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
     }
 
     private fun addLog(line: String) {
