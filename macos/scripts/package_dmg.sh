@@ -47,6 +47,8 @@ EOF
 
 if [[ -n "${DEVELOPER_ID:-}" ]]; then
     codesign --force --deep --options runtime --sign "$DEVELOPER_ID" "$APP_BUNDLE"
+else
+    codesign --force --deep --sign - "$APP_BUNDLE"
 fi
 
 hdiutil create -volname "TwoWay" -srcfolder "$APP_BUNDLE" -ov -format UDZO "$DMG_PATH"
