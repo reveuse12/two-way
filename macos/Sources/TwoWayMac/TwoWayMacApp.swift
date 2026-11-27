@@ -66,6 +66,7 @@ final class LandingViewModel: ObservableObject {
     func startIfNeeded() {
         guard !started else { return }
         started = true
+        server.maxConnectedPhones = entitlements.isPro ? 2 : 1
         server.notificationManager.requestAuthorization()
         do {
             let identity = try identityStore.loadOrCreateIdentity()
@@ -173,6 +174,16 @@ struct LandingView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Local IP: \(PairingQR.localWiFiIPv4() ?? "Unavailable")")
                     Text("Connected: \(vm.server.connectedClients) \(vm.server.pairedDeviceName.isEmpty ? "" : "(\(vm.server.pairedDeviceName))")")
+                    if vm.server.connectedPhones.count > 1 {
+                        HStack(spacing: 6) {
+                            ForEach(Array(vm.server.connectedPhones.values)) { phone in
+                                Button(phone.deviceName) {
+                                    vm.server.selectPhone(phone.id)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
                     if let bat = vm.server.latestBattery {
                         Text("Phone Battery: \(bat.levelPercent)% \(bat.isCharging ? "⚡" : "") • \(bat.networkType.uppercased())")
                             .font(.caption)

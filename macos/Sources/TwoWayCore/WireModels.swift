@@ -101,6 +101,7 @@ public struct NotificationEventPayload: Codable, Sendable, Identifiable {
     public let isSensitive: Bool
     public let actions: [NotificationActionSpec]
     public let postTime: Int64
+    public var sourceDeviceId: String?
 
     public init(
         notificationKey: String,
@@ -111,7 +112,8 @@ public struct NotificationEventPayload: Codable, Sendable, Identifiable {
         body: String,
         isSensitive: Bool = false,
         actions: [NotificationActionSpec] = [],
-        postTime: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+        postTime: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        sourceDeviceId: String? = nil
     ) {
         self.notificationKey = notificationKey
         self.packageName = packageName
@@ -122,6 +124,7 @@ public struct NotificationEventPayload: Codable, Sendable, Identifiable {
         self.isSensitive = isSensitive
         self.actions = actions
         self.postTime = postTime
+        self.sourceDeviceId = sourceDeviceId
     }
 }
 
@@ -288,6 +291,7 @@ public struct CallEventPayload: Codable, Sendable, Identifiable {
     public let callerNumber: String
     public let canAnswer: Bool
     public let canDecline: Bool
+    public var sourceDeviceId: String?
 
     public init(
         callId: String,
@@ -295,7 +299,8 @@ public struct CallEventPayload: Codable, Sendable, Identifiable {
         callerName: String,
         callerNumber: String = "",
         canAnswer: Bool = true,
-        canDecline: Bool = true
+        canDecline: Bool = true,
+        sourceDeviceId: String? = nil
     ) {
         self.callId = callId
         self.state = state
@@ -303,6 +308,7 @@ public struct CallEventPayload: Codable, Sendable, Identifiable {
         self.callerNumber = callerNumber
         self.canAnswer = canAnswer
         self.canDecline = canDecline
+        self.sourceDeviceId = sourceDeviceId
     }
 }
 

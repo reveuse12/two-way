@@ -25,7 +25,8 @@ struct TwoWaySpikeRunner {
             try await runEdgeCasesTest()
             try await runPhase2ClipboardMediaAndBatteryTest()
             try await runPhase3And4Tests()
-            print("ALL MACOS PHASE 0–4 + EDGE CASE TESTS PASSED (8/8)")
+            try await runMultiPhoneRoutingAndLimitTest()
+            print("ALL MACOS PHASE 0–4 + EDGE CASE + MULTI-PHONE TESTS PASSED (9/9)")
         } catch {
             fputs("ERROR: \(error)\n", stderr)
             exit(1)
@@ -617,7 +618,88 @@ struct TwoWaySpikeRunner {
         let finalCount = await MainActor.run { server.notifications.count }
         await MainActor.run { server.stop() }
         assert(finalCount == 0, "NotificationDismissed must clear keep1")
-        print("[PASS] 8/8 Phase 3 & 4: Signed SDP, Entitlements, Route StateMachine, Call HUD, SyncDigest & Multi-Mac Dismiss")
+        print("[PASS] 8/9 Phase 3 & 4: Signed SDP, Entitlements, Route StateMachine, Call HUD, SyncDigest & Multi-Mac Dismiss")
+    }
+
+    nonisolated static func runMultiPhoneRoutingAndLimitTest() async throws {
+        let store = IdentityStore(tag: "com.twoway.test.runner")
+        let identity = try store.loadOrCreateIdentity()
+
+        let server = await MainActor.run { LocalServer() }
+        await MainActor.run { server.maxConnectedPhones = 1 } // Free tier: max 1 phone
+        try await MainActor.run {
+            try server.start(identity: identity.identity, advertiseBonjour: false)
+        }
+        for _ in 0..<40 {
+            if await MainActor.run(body: { server.isListening && server.boundPort > 0 }) { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let port = await MainActor.run { server.boundPort }
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let wsMeta = NWProtocolWebSocket.Metadata(opcode: .text)
+
+        // Phone A connects and pairs
+        let phoneA = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
+        defer { phoneA.cancel() }
+        let helloA = WireEnvelope(sequenceId: 1, payload: .hello(DeviceHelloPayload(deviceId: "pA", deviceName: "Pixel 9", osVersion: "15", appVersion: "1.0")))
+        let capAStr = try await sendAndReceiveText(String(data: encoder.encode(helloA), encoding: .utf8)!, on: phoneA, metadata: wsMeta)
+        let capAEnv = try decoder.decode(WireEnvelope.self, from: Data(capAStr.utf8))
+        guard case .capabilities = capAEnv.payload else {
+            assert(false, "Phone A must pair cleanly")
+            return
+        }
+
+        // Phone B rejected on Free tier (maxConnectedPhones = 1) with 403
+        let phoneB1 = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
+        let helloB = WireEnvelope(sequenceId: 1, payload: .hello(DeviceHelloPayload(deviceId: "pB", deviceName: "Galaxy S25", osVersion: "15", appVersion: "1.0")))
+        let errBStr = try await sendAndReceiveText(String(data: encoder.encode(helloB), encoding: .utf8)!, on: phoneB1, metadata: wsMeta)
+        let errBEnv = try decoder.decode(WireEnvelope.self, from: Data(errBStr.utf8))
+        phoneB1.cancel()
+        guard case .error(let limitErr) = errBEnv.payload, limitErr.code == 403 else {
+            assert(false, "Expected 403 device limit error for 2nd phone on Free tier")
+            return
+        }
+
+        // Pro tier allows 2nd phone
+        await MainActor.run { server.maxConnectedPhones = 2 }
+        let phoneB = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
+        defer { phoneB.cancel() }
+        let capBStr = try await sendAndReceiveText(String(data: encoder.encode(helloB), encoding: .utf8)!, on: phoneB, metadata: wsMeta)
+        let capBEnv = try decoder.decode(WireEnvelope.self, from: Data(capBStr.utf8))
+        guard case .capabilities = capBEnv.payload else {
+            assert(false, "Phone B must pair on Pro tier (max 2)")
+            return
+        }
+
+        // Per-phone battery isolation
+        try await sendTextOnly(String(data: encoder.encode(WireEnvelope(sequenceId: 2, payload: .battery(BatteryStatusPayload(levelPercent: 90, isCharging: true, networkType: "wifi")))), encoding: .utf8)!, on: phoneA)
+        try await sendTextOnly(String(data: encoder.encode(WireEnvelope(sequenceId: 2, payload: .battery(BatteryStatusPayload(levelPercent: 35, isCharging: false, networkType: "5g")))), encoding: .utf8)!, on: phoneB)
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        let batA = await MainActor.run { server.connectedPhones["pA"]?.battery?.levelPercent }
+        let batB = await MainActor.run { server.connectedPhones["pB"]?.battery?.levelPercent }
+        assert(batA == 90 && batB == 35, "Per-phone battery state must stay isolated (got A=\(String(describing: batA)) B=\(String(describing: batB)))")
+
+        // Per-phone notification reply routing: reply to nB must go ONLY to phoneB
+        let notifB = WireEnvelope(sequenceId: 3, payload: .notification(NotificationEventPayload(notificationKey: "nB", packageName: "com.msg", appName: "Messages", iconHash: "", title: "Bob", body: "Ping", actions: [NotificationActionSpec(actionKey: "r0", title: "Reply", isQuickReply: true)])))
+        try await sendTextOnly(String(data: encoder.encode(notifB), encoding: .utf8)!, on: phoneB)
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        let waitB = Task { try await receiveText(on: phoneB) }
+        await MainActor.run {
+            server.sendNotificationAction(NotificationActionPayload(notificationKey: "nB", actionKey: "r0", replyText: "Only for Phone B"))
+        }
+        let replyBStr = try await waitB.value
+        let replyBEnv = try decoder.decode(WireEnvelope.self, from: Data(replyBStr.utf8))
+        guard case .notificationAction(let actB) = replyBEnv.payload, actB.replyText == "Only for Phone B" else {
+            assert(false, "Expected NotificationAction routed to Phone B")
+            return
+        }
+
+        await MainActor.run { server.stop() }
+        print("[PASS] 9/9 Multi-phone tier limit (403 Free / 2-phone Pro), isolated battery state & per-device reply routing")
     }
 
     nonisolated static func sendBinaryOnly(_ data: Data, on client: NWConnection) async throws {

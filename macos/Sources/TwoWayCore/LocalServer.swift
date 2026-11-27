@@ -3,6 +3,21 @@ import Network
 import Security
 import CryptoKit
 
+public struct ConnectedPhone: Identifiable, Sendable {
+    public let id: String
+    public var deviceName: String
+    public var osVersion: String
+    public var battery: BatteryStatusPayload?
+    public var media: MediaControlPayload?
+    public var call: CallEventPayload?
+
+    public init(id: String, deviceName: String, osVersion: String) {
+        self.id = id
+        self.deviceName = deviceName
+        self.osVersion = osVersion
+    }
+}
+
 @MainActor
 public final class LocalServer: ObservableObject {
     @Published public private(set) var isListening = false
@@ -17,7 +32,10 @@ public final class LocalServer: ObservableObject {
     @Published public private(set) var latestMedia: MediaControlPayload?
     @Published public private(set) var latestBattery: BatteryStatusPayload?
     @Published public private(set) var latestCall: CallEventPayload?
+    @Published public private(set) var connectedPhones: [String: ConnectedPhone] = [:]
+    @Published public var selectedDeviceId: String?
 
+    public var maxConnectedPhones: Int = 1 // 1 on Free tier, 2 on TwoWay Pro
     public var activePairingSession: PairingSession?
     public let iconCache: IconCache
     public let notificationManager: MacNotificationManager
@@ -26,6 +44,11 @@ public final class LocalServer: ObservableObject {
 
     private var listener: NWListener?
     private var controlConnections: [ObjectIdentifier: NWConnection] = [:]
+    private var deviceConnections: [String: NWConnection] = [:]
+    private var connectionToDeviceId: [ObjectIdentifier: String] = [:]
+    private var notificationToDeviceId: [String: String] = [:]
+    private var callToDeviceId: [String: String] = [:]
+    private var offerToConnection: [String: NWConnection] = [:]
     private var primaryControlConnection: NWConnection?
     private var lastSequenceIds: [ObjectIdentifier: UInt64] = [:]
     private var outboundSequenceId: UInt64 = 0
@@ -118,6 +141,13 @@ public final class LocalServer: ObservableObject {
             conn.cancel()
         }
         controlConnections.removeAll()
+        deviceConnections.removeAll()
+        connectionToDeviceId.removeAll()
+        notificationToDeviceId.removeAll()
+        callToDeviceId.removeAll()
+        offerToConnection.removeAll()
+        connectedPhones.removeAll()
+        selectedDeviceId = nil
         primaryControlConnection = nil
         lastSequenceIds.removeAll()
         for writer in activeWriters.values {
@@ -137,28 +167,44 @@ public final class LocalServer: ObservableObject {
 
     // MARK: - Public Actions (Mac -> Android)
 
-    public func sendNotificationAction(_ action: NotificationActionPayload) {
-        guard let conn = primaryControlConnection else { return }
+    private func targetConnection(for deviceId: String?) -> NWConnection? {
+        if let deviceId, let conn = deviceConnections[deviceId] {
+            return conn
+        }
+        if let selectedDeviceId, let conn = deviceConnections[selectedDeviceId] {
+            return conn
+        }
+        return primaryControlConnection
+    }
+
+    public func sendNotificationAction(_ action: NotificationActionPayload, to deviceId: String? = nil) {
+        let resolvedDevice = deviceId ?? notificationToDeviceId[action.notificationKey]
+        guard let conn = targetConnection(for: resolvedDevice) else { return }
         sendEnvelope(.notificationAction(action), on: conn)
         appendLog("Sent NotificationAction (\(action.actionKey)) for \(action.notificationKey)")
     }
 
     public func sendClipboardText(_ text: String, hash: UInt64? = nil) {
-        guard let conn = primaryControlConnection else { return }
+        guard !controlConnections.isEmpty else { return }
         let h = hash ?? ClipboardEchoSuppressor.fnv1a64(text)
-        sendEnvelope(.clipboard(ClipboardPayload(text: text, contentHash: h)), on: conn)
-        appendLog("Sent Mac clipboard (\(text.count) chars)")
+        for conn in controlConnections.values {
+            sendEnvelope(.clipboard(ClipboardPayload(text: text, contentHash: h)), on: conn)
+        }
+        appendLog("Sent Mac clipboard (\(text.count) chars) to \(controlConnections.count) device(s)")
     }
 
     public func sendClipboardSmallImage(_ pngData: Data, hash: UInt64? = nil) {
-        guard let conn = primaryControlConnection else { return }
+        guard !controlConnections.isEmpty else { return }
         let h = hash ?? ClipboardEchoSuppressor.fnv1a64(pngData)
-        sendEnvelope(.clipboard(ClipboardPayload(text: "", imagePngBase64: pngData.base64EncodedString(), contentHash: h)), on: conn)
+        let b64 = pngData.base64EncodedString()
+        for conn in controlConnections.values {
+            sendEnvelope(.clipboard(ClipboardPayload(text: "", imagePngBase64: b64, contentHash: h)), on: conn)
+        }
         appendLog("Sent Mac clipboard image (\(pngData.count) bytes)")
     }
 
-    public func sendClipboardLargeImage(_ pngData: Data) {
-        guard let conn = primaryControlConnection else { return }
+    public func sendClipboardLargeImage(_ pngData: Data, to deviceId: String? = nil) {
+        guard let conn = targetConnection(for: deviceId) else { return }
         let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("twoway-clip-\(UUID().uuidString).png")
         do {
             try pngData.write(to: tempURL)
@@ -178,24 +224,32 @@ public final class LocalServer: ObservableObject {
         }
     }
 
-    public func sendMediaCommand(_ command: MediaControlPayload.Command) {
-        guard let conn = primaryControlConnection else { return }
+    public func sendMediaCommand(_ command: MediaControlPayload.Command, to deviceId: String? = nil) {
+        guard let conn = targetConnection(for: deviceId) else { return }
         sendEnvelope(.media(MediaControlPayload(command: command)), on: conn)
         appendLog("Sent Media command: \(command.rawValue)")
     }
 
-    public func sendCallAction(callId: String, action: CallActionPayload.Action) {
-        guard let conn = primaryControlConnection else { return }
+    public func sendCallAction(callId: String, action: CallActionPayload.Action, to deviceId: String? = nil) {
+        let resolvedDevice = deviceId ?? callToDeviceId[callId]
+        guard let conn = targetConnection(for: resolvedDevice) else { return }
         sendEnvelope(.callAction(CallActionPayload(callId: callId, action: action)), on: conn)
         appendLog("Sent CallAction \(action.rawValue) for \(callId)")
         if action == .decline {
-            latestCall = nil
+            if let devId = resolvedDevice, var phone = connectedPhones[devId] {
+                phone.call = nil
+                connectedPhones[devId] = phone
+            }
+            if latestCall?.callId == callId {
+                latestCall = nil
+            }
         }
     }
 
     public func acceptIncomingFile(transferId: String) {
         pendingConfirmations.removeAll { $0.id == transferId }
-        guard let offer = incomingOffers[transferId], let conn = primaryControlConnection else { return }
+        guard let offer = incomingOffers[transferId],
+              let conn = offerToConnection[transferId] ?? primaryControlConnection else { return }
         do {
             let writer = try IncomingFileWriter(offer: offer, destinationDir: fileDestinationDir)
             activeWriters[transferId] = writer
@@ -210,14 +264,14 @@ public final class LocalServer: ObservableObject {
     public func rejectIncomingFile(transferId: String, reason: String = "Rejected by user") {
         pendingConfirmations.removeAll { $0.id == transferId }
         incomingOffers.removeValue(forKey: transferId)
-        guard let conn = primaryControlConnection else { return }
+        guard let conn = offerToConnection.removeValue(forKey: transferId) ?? primaryControlConnection else { return }
         sendEnvelope(.fileAck(FileAckPayload(transferId: transferId, accepted: false, rejectReason: reason)), on: conn)
         appendLog("Rejected incoming file \(transferId): \(reason)")
     }
 
     @discardableResult
-    public func offerFile(at url: URL) throws -> FileOfferPayload {
-        guard let conn = primaryControlConnection else {
+    public func offerFile(at url: URL, to deviceId: String? = nil) throws -> FileOfferPayload {
+        guard let conn = targetConnection(for: deviceId) else {
             throw NSError(domain: "TwoWay", code: -1, userInfo: [NSLocalizedDescriptionKey: "No connected Android device"])
         }
         let data = try Data(contentsOf: url)
@@ -231,6 +285,16 @@ public final class LocalServer: ObservableObject {
         sendEnvelope(.fileOffer(offer), on: conn)
         appendLog("Offered file \(offer.fileName) (\(offer.fileSize) bytes) id=\(offer.transferId)")
         return offer
+    }
+
+    public func selectPhone(_ deviceId: String) {
+        selectedDeviceId = deviceId
+        if let phone = connectedPhones[deviceId] {
+            pairedDeviceName = phone.deviceName
+            latestBattery = phone.battery
+            latestMedia = phone.media
+            latestCall = phone.call
+        }
     }
 
     // MARK: - Connection Lifecycle
@@ -269,6 +333,21 @@ public final class LocalServer: ObservableObject {
     private func cleanupConnection(_ id: ObjectIdentifier) {
         controlConnections.removeValue(forKey: id)
         lastSequenceIds.removeValue(forKey: id)
+        if let devId = connectionToDeviceId.removeValue(forKey: id) {
+            deviceConnections.removeValue(forKey: devId)
+            connectedPhones.removeValue(forKey: devId)
+            if selectedDeviceId == devId {
+                selectedDeviceId = connectedPhones.keys.first
+                if let next = selectedDeviceId {
+                    selectPhone(next)
+                } else {
+                    pairedDeviceName = ""
+                    latestBattery = nil
+                    latestMedia = nil
+                    latestCall = nil
+                }
+            }
+        }
         if let transferId = bulkStreamTransferIds.removeValue(forKey: id) {
             activeWriters.removeValue(forKey: transferId)?.abort()
         }
@@ -387,7 +466,22 @@ public final class LocalServer: ObservableObject {
                 }
                 activePairingSession = nil
             }
-            pairedDeviceName = hello.deviceName
+            let connId = ObjectIdentifier(connection)
+            if connectedPhones[hello.deviceId] == nil && connectedPhones.count >= maxConnectedPhones {
+                sendEnvelope(.error(ErrorPayload(
+                    code: 403,
+                    message: "Device limit reached (max \(maxConnectedPhones) phone\(maxConnectedPhones == 1 ? "" : "s")). Upgrade to TwoWay Pro for multi-device."
+                )), on: connection)
+                appendLog("Rejected \(hello.deviceName): max \(maxConnectedPhones) phone(s) reached")
+                return
+            }
+            connectionToDeviceId[connId] = hello.deviceId
+            deviceConnections[hello.deviceId] = connection
+            let phone = connectedPhones[hello.deviceId] ?? ConnectedPhone(id: hello.deviceId, deviceName: hello.deviceName, osVersion: hello.osVersion)
+            connectedPhones[hello.deviceId] = phone
+            if selectedDeviceId == nil || selectedDeviceId == hello.deviceId {
+                selectPhone(hello.deviceId)
+            }
             sendEnvelope(.capabilities(CapabilitiesPayload(supportedFeatures: ["notifications", "quick_reply", "file_drop", "clipboard"])), on: connection)
             appendLog("DeviceHello accepted: \(hello.deviceName) (\(hello.osVersion))")
 
@@ -423,15 +517,36 @@ public final class LocalServer: ObservableObject {
             }
 
         case .media(let media):
-            latestMedia = media
+            if let devId = connectionToDeviceId[ObjectIdentifier(connection)], var phone = connectedPhones[devId] {
+                phone.media = media
+                connectedPhones[devId] = phone
+                if selectedDeviceId == nil || selectedDeviceId == devId { latestMedia = media }
+            } else {
+                latestMedia = media
+            }
             appendLog("Now Playing: \(media.title) — \(media.artist) (\(media.isPlaying ? "Playing" : "Paused"))")
 
         case .battery(let battery):
-            latestBattery = battery
+            if let devId = connectionToDeviceId[ObjectIdentifier(connection)], var phone = connectedPhones[devId] {
+                phone.battery = battery
+                connectedPhones[devId] = phone
+                if selectedDeviceId == nil || selectedDeviceId == devId { latestBattery = battery }
+            } else {
+                latestBattery = battery
+            }
             appendLog("Battery: \(battery.levelPercent)% \(battery.isCharging ? "⚡" : "") (\(battery.networkType))")
 
         case .callEvent(let call):
-            latestCall = call.state == .ended ? nil : call
+            var stamped = call
+            if let devId = connectionToDeviceId[ObjectIdentifier(connection)] {
+                stamped.sourceDeviceId = devId
+                callToDeviceId[call.callId] = devId
+                if var phone = connectedPhones[devId] {
+                    phone.call = call.state == .ended ? nil : stamped
+                    connectedPhones[devId] = phone
+                }
+            }
+            latestCall = call.state == .ended ? nil : stamped
             appendLog("Call [\(call.state.rawValue)]: \(call.callerName) \(call.callerNumber)")
 
         case .syncDigest(let digest):
@@ -449,6 +564,7 @@ public final class LocalServer: ObservableObject {
 
         case .fileOffer(let offer):
             incomingOffers[offer.transferId] = offer
+            offerToConnection[offer.transferId] = connection
             if FileGuard.requiresExecutableConfirmation(fileName: offer.fileName) {
                 pendingConfirmations.append(PendingIncomingTransfer(offer: offer, requiresConfirmation: true))
                 appendLog("Guarded file \(offer.fileName) awaiting user confirmation")
@@ -475,8 +591,13 @@ public final class LocalServer: ObservableObject {
     }
 
     private func handleNotificationEvent(_ event: NotificationEventPayload, on connection: NWConnection) {
+        var stamped = event
+        if let devId = connectionToDeviceId[ObjectIdentifier(connection)] {
+            stamped.sourceDeviceId = devId
+            notificationToDeviceId[event.notificationKey] = devId
+        }
         notifications.removeAll { $0.notificationKey == event.notificationKey }
-        notifications.insert(event, at: 0)
+        notifications.insert(stamped, at: 0)
         if notifications.count > 50 {
             notifications.removeLast(notifications.count - 50)
         }
@@ -488,7 +609,7 @@ public final class LocalServer: ObservableObject {
                 if cachedURL == nil && !event.iconHash.isEmpty {
                     self.sendEnvelope(.iconRequest(IconRequestPayload(packageName: event.packageName, iconHash: event.iconHash)), on: connection)
                 }
-                self.notificationManager.present(event, iconURL: cachedURL)
+                self.notificationManager.present(stamped, iconURL: cachedURL)
             }
         }
     }
