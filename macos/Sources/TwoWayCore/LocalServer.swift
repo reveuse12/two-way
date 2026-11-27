@@ -3,6 +3,20 @@ import Network
 @preconcurrency import Security
 import CryptoKit
 
+public struct PairedDeviceRecord: Codable, Identifiable, Sendable {
+    public let id: String
+    public var deviceName: String
+    public var osVersion: String
+    public var lastSeenAt: Date
+
+    public init(id: String, deviceName: String, osVersion: String, lastSeenAt: Date = Date()) {
+        self.id = id
+        self.deviceName = deviceName
+        self.osVersion = osVersion
+        self.lastSeenAt = lastSeenAt
+    }
+}
+
 public struct ConnectedPhone: Identifiable, Sendable {
     public let id: String
     public var deviceName: String
@@ -33,6 +47,7 @@ public final class LocalServer: ObservableObject {
     @Published public private(set) var latestBattery: BatteryStatusPayload?
     @Published public private(set) var latestCall: CallEventPayload?
     @Published public private(set) var connectedPhones: [String: ConnectedPhone] = [:]
+    @Published public private(set) var pairedDevices: [PairedDeviceRecord] = []
     @Published public var selectedDeviceId: String?
 
     public var maxConnectedPhones: Int = 1 // 1 on Free tier, 2 on TwoWay Pro
@@ -63,6 +78,7 @@ public final class LocalServer: ObservableObject {
 
     // Authenticated device tokens (deviceId -> 256-bit hex token)
     private static let trustedTokensKey = "com.twoway.trustedDeviceTokens"
+    private static let pairedDevicesKey = "com.twoway.pairedDevices"
     private let persistTrustedTokens: Bool
     public var requirePairingAuth: Bool = true
     private var trustedDeviceTokens: [String: String] = [:]
@@ -82,6 +98,11 @@ public final class LocalServer: ObservableObject {
         if persistTrustedTokens,
            let saved = UserDefaults.standard.dictionary(forKey: Self.trustedTokensKey) as? [String: String] {
             self.trustedDeviceTokens = saved
+        }
+        if persistTrustedTokens,
+           let data = UserDefaults.standard.data(forKey: Self.pairedDevicesKey),
+           let decoded = try? JSONDecoder().decode([PairedDeviceRecord].self, from: data) {
+            self.pairedDevices = decoded
         }
         self.notificationManager.onActionTriggered = { [weak self] action in
             self?.sendNotificationAction(action)
@@ -332,6 +353,30 @@ public final class LocalServer: ObservableObject {
         appendLog("Disconnected \(connectedPhones[deviceId]?.deviceName ?? deviceId)")
     }
 
+    public func forgetPairedDevice(deviceId: String) {
+        disconnectPhone(deviceId: deviceId)
+        pairedDevices.removeAll { $0.id == deviceId }
+        savePairedDevices()
+        appendLog("Forgot paired device \(deviceId)")
+    }
+
+    private func upsertPairedDevice(id: String, name: String, osVersion: String) {
+        if let idx = pairedDevices.firstIndex(where: { $0.id == id }) {
+            pairedDevices[idx].deviceName = name
+            pairedDevices[idx].osVersion = osVersion
+            pairedDevices[idx].lastSeenAt = Date()
+        } else {
+            pairedDevices.insert(PairedDeviceRecord(id: id, deviceName: name, osVersion: osVersion), at: 0)
+        }
+        savePairedDevices()
+    }
+
+    private func savePairedDevices() {
+        guard persistTrustedTokens,
+              let data = try? JSONEncoder().encode(pairedDevices) else { return }
+        UserDefaults.standard.set(data, forKey: Self.pairedDevicesKey)
+    }
+
     public func dismissNotification(notificationKey: String) {
         notifications.removeAll { $0.notificationKey == notificationKey }
         notificationManager.remove(notificationKey: notificationKey)
@@ -543,6 +588,7 @@ public final class LocalServer: ObservableObject {
             deviceConnections[hello.deviceId] = connection
             let phone = connectedPhones[hello.deviceId] ?? ConnectedPhone(id: hello.deviceId, deviceName: hello.deviceName, osVersion: hello.osVersion)
             connectedPhones[hello.deviceId] = phone
+            upsertPairedDevice(id: hello.deviceId, name: hello.deviceName, osVersion: hello.osVersion)
             if selectedDeviceId == nil || selectedDeviceId == hello.deviceId {
                 selectPhone(hello.deviceId)
             }

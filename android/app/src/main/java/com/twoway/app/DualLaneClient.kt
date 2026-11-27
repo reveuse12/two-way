@@ -33,7 +33,7 @@ object ConnectionHub {
 
 class DualLaneClient(
     private val context: Context?,
-    private val params: PairingParams,
+    @Volatile private var params: PairingParams,
     private val onLog: (String) -> Unit
 ) {
     private val okHttp: OkHttpClient = PinnedTlsClientFactory.createClient(params.certSha256)
@@ -118,6 +118,18 @@ class DualLaneClient(
         if (isClosedByUser || authRejected) return
         if (controlSocket == null && !isConnecting.get()) {
             connect()
+        }
+    }
+
+    fun updateEndpoint(ip: String, port: Int) {
+        if (isClosedByUser || authRejected) return
+        if (params.ip == ip && params.port == port && isReady) return
+        val updated = params.copy(ip = ip, port = port, nonce = "")
+        params = updated
+        context?.let { PairedMacStore.save(it, updated) }
+        if (!isReady) {
+            onLog("Discovered paired Mac at $ip:$port via Wi-Fi")
+            reconnectIfNeeded()
         }
     }
 

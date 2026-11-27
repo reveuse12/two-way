@@ -213,7 +213,7 @@ struct LandingView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    if server.connectedPhones.isEmpty {
+                    if server.connectedPhones.isEmpty && server.pairedDevices.isEmpty {
                         HStack(spacing: 12) {
                             Image(systemName: "iphone.slash")
                                 .font(.title3)
@@ -240,6 +240,37 @@ struct LandingView: View {
                                 onSyncClipboard: { vm.sendCurrentClipboard() },
                                 onDisconnect: { server.disconnectPhone(deviceId: phone.id) }
                             )
+                        }
+
+                        let offlinePaired = server.pairedDevices.filter { server.connectedPhones[$0.id] == nil }
+                        if !offlinePaired.isEmpty {
+                            Text("Previously Paired (Auto-connects on same Wi-Fi)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 4)
+                            ForEach(offlinePaired) { saved in
+                                HStack(spacing: 12) {
+                                    Image(systemName: "iphone.gen3")
+                                        .font(.title3)
+                                        .foregroundStyle(.secondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(saved.deviceName)
+                                            .font(.subheadline.weight(.medium))
+                                        Text("Android \(saved.osVersion) • Offline • Waiting on Wi-Fi")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("Forget") {
+                                        server.forgetPairedDevice(deviceId: saved.id)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                                .padding(10)
+                                .background(.quaternary.opacity(0.22))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
                         }
                     }
                 }

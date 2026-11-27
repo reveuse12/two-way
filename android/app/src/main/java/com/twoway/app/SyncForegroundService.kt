@@ -13,6 +13,7 @@ import android.os.IBinder
 
 class SyncForegroundService : Service() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var macDiscovery: MacDiscovery? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -25,6 +26,14 @@ class SyncForegroundService : Service() {
         runCatching {
             cm?.registerDefaultNetworkCallback(callback)
             networkCallback = callback
+        }
+
+        if (PairedMacStore.load(applicationContext) != null) {
+            val discovery = MacDiscovery(applicationContext) { ip, port ->
+                ConnectionHub.activeClient?.updateEndpoint(ip, port)
+            }
+            discovery.start()
+            macDiscovery = discovery
         }
     }
 
@@ -72,6 +81,8 @@ class SyncForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        macDiscovery?.stop()
+        macDiscovery = null
         networkCallback?.let { cb ->
             runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
         }
