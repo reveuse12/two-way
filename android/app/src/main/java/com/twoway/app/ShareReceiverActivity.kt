@@ -13,12 +13,9 @@ class ShareReceiverActivity : Activity() {
             @Suppress("DEPRECATION")
             val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
             if (uri != null) {
-                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 val name = resolveFileName(uri)
                 val mime = contentResolver.getType(uri) ?: "application/octet-stream"
-                if (bytes != null) {
-                    ConnectionHub.activeClient?.sendFile(name, mime, bytes)
-                }
+                ConnectionHub.activeClient?.sendFileUri(uri, name, mime)
             } else {
                 val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
                 if (sharedText.startsWith("http://", ignoreCase = true) ||

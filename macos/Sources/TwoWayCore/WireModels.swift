@@ -222,10 +222,33 @@ public struct ClipboardPayload: Codable, Sendable {
     public let imagePngBase64: String?
     public let contentHash: UInt64
 
+    enum CodingKeys: String, CodingKey {
+        case text, imagePngBase64, contentHash
+    }
+
     public init(text: String, imagePngBase64: String? = nil, contentHash: UInt64) {
         self.text = text
         self.imagePngBase64 = imagePngBase64
         self.contentHash = contentHash
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        text = try c.decode(String.self, forKey: .text)
+        imagePngBase64 = try c.decodeIfPresent(String.self, forKey: .imagePngBase64)
+        if let unsigned = try? c.decode(UInt64.self, forKey: .contentHash) {
+            contentHash = unsigned
+        } else {
+            let signed = try c.decode(Int64.self, forKey: .contentHash)
+            contentHash = UInt64(bitPattern: signed)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(text, forKey: .text)
+        try c.encodeIfPresent(imagePngBase64, forKey: .imagePngBase64)
+        try c.encode(Int64(bitPattern: contentHash), forKey: .contentHash)
     }
 }
 

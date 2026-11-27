@@ -239,7 +239,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun sendPickedFile(uri: Uri) {
-        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
         var name = "file"
         contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -248,7 +247,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         val mime = contentResolver.getType(uri) ?: "application/octet-stream"
-        ConnectionHub.activeClient?.sendFile(name, mime, bytes)
+        ConnectionHub.activeClient?.sendFileUri(uri, name, mime)
     }
 
     private fun addLog(line: String) {

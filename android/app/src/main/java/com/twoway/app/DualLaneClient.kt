@@ -52,8 +52,9 @@ class DualLaneClient(
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 
     private val pendingEnvelopes = ConcurrentLinkedQueue<(Long) -> String>()
-    private val pendingOutgoing = ConcurrentHashMap<String, Pair<FileOfferPayload, ByteArray>>()
+    private val pendingOutgoing = ConcurrentHashMap<String, Pair<FileOfferPayload, File>>()
     private val pendingIncoming = ConcurrentHashMap<String, FileOfferPayload>()
+    @Volatile private var activeAlarmPlayer: MediaPlayer? = null
 
     private fun resolvedDeviceId(): String {
         val ctx = context ?: return "android-test"
@@ -130,12 +131,17 @@ class DualLaneClient(
 
     fun updateEndpoint(ip: String, port: Int) {
         if (isClosedByUser || authRejected) return
-        if (params.ip == ip && params.port == port && isReady) return
-        val updated = params.copy(ip = ip, port = port, nonce = "")
-        params = updated
-        context?.let { PairedMacStore.save(it, updated) }
+        if (params.ip == ip && params.port == port) {
+            if (!isReady) reconnectIfNeeded()
+            return
+        }
+        params = params.copy(ip = ip, port = port, nonce = "")
         if (!isReady) {
             onLog("Discovered paired Mac at $ip:$port via Wi-Fi")
+            if (isConnecting.compareAndSet(true, false)) {
+                controlSocket?.cancel()
+                controlSocket = null
+            }
             reconnectIfNeeded()
         }
     }
@@ -202,26 +208,84 @@ class DualLaneClient(
         if (sent) onLog("Sent link to Mac: $url")
     }
 
+    fun sendFileUri(uri: Uri, fileName: String, mimeType: String) {
+        val ctx = context ?: return
+        scheduler.execute {
+            val tempFile = File.createTempFile("twoway_ul_", ".part", ctx.cacheDir)
+            try {
+                val digest = MessageDigest.getInstance("SHA-256")
+                var totalBytes = 0L
+                ctx.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(tempFile).use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            out.write(buf, 0, read)
+                            digest.update(buf, 0, read)
+                            totalBytes += read
+                        }
+                    }
+                } ?: run {
+                    tempFile.delete()
+                    onLog("Cannot read selected file: $fileName")
+                    return@execute
+                }
+                val sha = digest.digest().joinToString("") { "%02x".format(it) }
+                offerStagedFile(fileName, mimeType, totalBytes, sha, tempFile)
+            } catch (t: Throwable) {
+                tempFile.delete()
+                onLog("Failed to prepare $fileName: ${t.message}")
+            }
+        }
+    }
+
     fun sendFile(fileName: String, mimeType: String, bytes: ByteArray) {
-        val ws = controlSocket ?: run {
-            onLog("Cannot send file: Control Lane not connected")
+        val tempFile = File.createTempFile("twoway_ul_", ".part", context?.cacheDir)
+        runCatching {
+            FileOutputStream(tempFile).use { it.write(bytes) }
+        }.onFailure {
+            tempFile.delete()
+            onLog("Failed to stage $fileName: ${it.message}")
             return
         }
         val sha = sha256Hex(bytes)
+        offerStagedFile(fileName, mimeType, bytes.size.toLong(), sha, tempFile)
+    }
+
+    private fun offerStagedFile(
+        fileName: String,
+        mimeType: String,
+        fileSize: Long,
+        sha256: String,
+        tempFile: File
+    ) {
+        val ws = controlSocket ?: run {
+            tempFile.delete()
+            onLog("Cannot send file: Control Lane not connected")
+            return
+        }
         val offer = FileOfferPayload(
             fileName = fileName,
             mimeType = mimeType,
-            fileSize = bytes.size.toLong(),
-            sha256Hash = sha
+            fileSize = fileSize,
+            sha256Hash = sha256
         )
-        pendingOutgoing[offer.transferId] = offer to bytes
+        pendingOutgoing[offer.transferId] = offer to tempFile
         ws.send(WireCodec.fileOffer(outboundSeq.incrementAndGet(), offer))
-        onLog("Offered $fileName (${bytes.size} bytes) id=${offer.transferId}")
+        onLog("Offered $fileName ($fileSize bytes) id=${offer.transferId}")
     }
 
     fun close() {
         isClosedByUser = true
         isReady = false
+        runCatching {
+            if (activeAlarmPlayer?.isPlaying == true) activeAlarmPlayer?.stop()
+            activeAlarmPlayer?.release()
+        }
+        activeAlarmPlayer = null
+        pendingOutgoing.values.forEach { (_, file) -> file.delete() }
+        pendingOutgoing.clear()
         controlSocket?.close(1000, "Closing")
         controlSocket = null
         scheduler.shutdownNow()
@@ -236,6 +300,7 @@ class DualLaneClient(
         when (type) {
             "capabilities" -> {
                 isReady = true
+                context?.let { PairedMacStore.save(it, params.copy(nonce = "")) }
                 val issuedToken = obj.optString("authToken")
                 if (issuedToken.isNotEmpty()) {
                     context?.let { PairedMacStore.saveAuthToken(it, issuedToken) }
@@ -292,6 +357,7 @@ class DualLaneClient(
                 val accepted = obj.optBoolean("accepted")
                 val pair = pendingOutgoing.remove(id) ?: return
                 if (!accepted) {
+                    pair.second.delete()
                     onLog("File rejected by Mac: ${obj.optString("rejectReason")}")
                     return
                 }
@@ -338,6 +404,14 @@ class DualLaneClient(
     private fun playFindPhoneAlarm(durationSeconds: Int) {
         val ctx = context ?: return
         runCatching {
+            activeAlarmPlayer?.let { prev ->
+                runCatching {
+                    if (prev.isPlaying) prev.stop()
+                    prev.release()
+                }
+            }
+            activeAlarmPlayer = null
+
             val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                 ?: return
@@ -353,16 +427,20 @@ class DualLaneClient(
                 prepare()
                 start()
             }
-            scheduler.schedule({
-                runCatching {
-                    if (player.isPlaying) player.stop()
-                    player.release()
-                }
-            }, durationSeconds.toLong(), TimeUnit.SECONDS)
+            activeAlarmPlayer = player
+            runCatching {
+                scheduler.schedule({
+                    runCatching {
+                        if (activeAlarmPlayer === player) activeAlarmPlayer = null
+                        if (player.isPlaying) player.stop()
+                        player.release()
+                    }
+                }, durationSeconds.toLong(), TimeUnit.SECONDS)
+            }
         }
     }
 
-    private fun uploadOverBulkLane(offer: FileOfferPayload, bytes: ByteArray) {
+    private fun uploadOverBulkLane(offer: FileOfferPayload, stagedFile: File) {
         val req = Request.Builder()
             .url("wss://${params.ip}:${params.port}/ws/bulk?transfer_id=${offer.transferId}")
             .build()
@@ -374,21 +452,33 @@ class DualLaneClient(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (text == "BULK_READY:${offer.transferId}") {
-                    val chunkSize = 64 * 1024
-                    var offset = 0
-                    while (offset < bytes.size) {
-                        val end = minOf(offset + chunkSize, bytes.size)
-                        webSocket.send(bytes.toByteString(offset, end - offset))
-                        offset = end
+                    val buf = ByteArray(64 * 1024)
+                    stagedFile.inputStream().use { input ->
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            webSocket.send(buf.toByteString(0, read))
+                        }
                     }
                     webSocket.send("BULK_DONE:${offer.transferId}")
                 } else if (text == "BULK_VERIFIED:${offer.transferId}") {
+                    stagedFile.delete()
                     onLog("Upload verified on Mac: ${offer.fileName}")
                     webSocket.close(1000, "Verified")
                 } else if (text.startsWith("BULK_ERROR:")) {
+                    stagedFile.delete()
                     onLog("Bulk upload error: $text")
                     webSocket.close(1011, "Error")
                 }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                stagedFile.delete()
+                onLog("Upload failed for ${offer.fileName}: ${t.message}")
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                stagedFile.delete()
             }
         })
     }
@@ -401,6 +491,7 @@ class DualLaneClient(
         val tempFile = File.createTempFile("twoway_dl_", ".part", context?.cacheDir)
         val tempOut = FileOutputStream(tempFile)
         val digest = MessageDigest.getInstance("SHA-256")
+        var finished = false
 
         okHttp.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -415,6 +506,7 @@ class DualLaneClient(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (text == "BULK_DONE:${offer.transferId}") {
+                    finished = true
                     runCatching { tempOut.close() }
                     val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                     if (actualSha.equals(offer.sha256Hash, ignoreCase = true)) {
@@ -429,9 +521,20 @@ class DualLaneClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                runCatching { tempOut.close() }
-                tempFile.delete()
+                if (!finished) {
+                    finished = true
+                    runCatching { tempOut.close() }
+                    tempFile.delete()
+                }
                 onLog("Download failed for ${offer.fileName}: ${t.message}")
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!finished) {
+                    finished = true
+                    runCatching { tempOut.close() }
+                    tempFile.delete()
+                }
             }
         })
     }

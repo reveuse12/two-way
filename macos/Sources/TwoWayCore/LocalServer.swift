@@ -359,18 +359,20 @@ public final class LocalServer: ObservableObject {
     }
 
     public func disconnectPhone(deviceId: String) {
-        trustedDeviceTokens.removeValue(forKey: deviceId)
-        if persistTrustedTokens {
-            UserDefaults.standard.set(trustedDeviceTokens, forKey: Self.trustedTokensKey)
-        }
         guard let conn = deviceConnections[deviceId] else { return }
-        sendEnvelope(.unpair(UnpairPayload(reason: "Disconnected by Mac")), on: conn)
         conn.cancel()
         appendLog("Disconnected \(connectedPhones[deviceId]?.deviceName ?? deviceId)")
     }
 
     public func forgetPairedDevice(deviceId: String) {
-        disconnectPhone(deviceId: deviceId)
+        trustedDeviceTokens.removeValue(forKey: deviceId)
+        if persistTrustedTokens {
+            UserDefaults.standard.set(trustedDeviceTokens, forKey: Self.trustedTokensKey)
+        }
+        if let conn = deviceConnections[deviceId] {
+            sendEnvelope(.unpair(UnpairPayload(reason: "Forgotten by Mac")), on: conn)
+            conn.cancel()
+        }
         pairedDevices.removeAll { $0.id == deviceId }
         savePairedDevices()
         appendLog("Forgot paired device \(deviceId)")
