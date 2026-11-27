@@ -119,7 +119,7 @@ struct TwoWaySpikeRunner {
 
         let server = await MainActor.run { LocalServer() }
         try await MainActor.run {
-            try server.start(identity: identity.identity, advertiseBonjour: false)
+            try server.start(identity: identity.identity, advertiseBonjour: false, preferredPort: nil)
         }
         for _ in 0..<40 {
             if await MainActor.run(body: { server.isListening && server.boundPort > 0 }) { break }
@@ -154,7 +154,7 @@ struct TwoWaySpikeRunner {
 
         let server = await MainActor.run { LocalServer(iconCache: iconCache) }
         try await MainActor.run {
-            try server.start(identity: identity.identity, advertiseBonjour: false)
+            try server.start(identity: identity.identity, advertiseBonjour: false, preferredPort: nil)
         }
         for _ in 0..<40 {
             if await MainActor.run(body: { server.isListening && server.boundPort > 0 }) { break }
@@ -261,7 +261,7 @@ struct TwoWaySpikeRunner {
         let server = await MainActor.run { LocalServer() }
         await MainActor.run { server.fileDestinationDir = destDir }
         try await MainActor.run {
-            try server.start(identity: identity.identity, advertiseBonjour: false)
+            try server.start(identity: identity.identity, advertiseBonjour: false, preferredPort: nil)
         }
         for _ in 0..<40 {
             if await MainActor.run(body: { server.isListening && server.boundPort > 0 }) { break }
@@ -334,7 +334,7 @@ struct TwoWaySpikeRunner {
         let server = await MainActor.run { LocalServer() }
         await MainActor.run { server.fileDestinationDir = destDir }
         try await MainActor.run {
-            try server.start(identity: identity.identity, advertiseBonjour: false)
+            try server.start(identity: identity.identity, advertiseBonjour: false, preferredPort: nil)
         }
         for _ in 0..<40 {
             if await MainActor.run(body: { server.isListening && server.boundPort > 0 }) { break }
@@ -486,7 +486,7 @@ struct TwoWaySpikeRunner {
 
         let server = await MainActor.run { LocalServer() }
         try await MainActor.run {
-            try server.start(identity: identity.identity, advertiseBonjour: false)
+            try server.start(identity: identity.identity, advertiseBonjour: false, preferredPort: nil)
         }
         print("DEBUG T3: server started")
         for _ in 0..<40 {
@@ -568,7 +568,7 @@ struct TwoWaySpikeRunner {
         // 3. Live CallEvent -> CallAction + SyncDigest pruning + NotificationDismissed
         let server = await MainActor.run { LocalServer() }
         try await MainActor.run {
-            try server.start(identity: identity.identity, advertiseBonjour: false)
+            try server.start(identity: identity.identity, advertiseBonjour: false, preferredPort: nil)
         }
         for _ in 0..<40 {
             if await MainActor.run(body: { server.isListening && server.boundPort > 0 }) { break }
@@ -628,7 +628,7 @@ struct TwoWaySpikeRunner {
         let server = await MainActor.run { LocalServer() }
         await MainActor.run { server.maxConnectedPhones = 1 } // Free tier: max 1 phone
         try await MainActor.run {
-            try server.start(identity: identity.identity, advertiseBonjour: false)
+            try server.start(identity: identity.identity, advertiseBonjour: false, preferredPort: nil)
         }
         for _ in 0..<40 {
             if await MainActor.run(body: { server.isListening && server.boundPort > 0 }) { break }

@@ -42,6 +42,7 @@ public final class IdentityStore: @unchecked Sendable {
     }
 
     public func loadOrCreateIdentity() throws -> DeviceIdentity {
+        _ = try ensureKeychain()
         if let existing = try loadExistingIdentity() {
             return existing
         }
@@ -58,6 +59,9 @@ public final class IdentityStore: @unchecked Sendable {
             tempKeychainURL = nil
         }
         if !ephemeral {
+            if let url = try? persistentKeychainURL() {
+                try? FileManager.default.removeItem(at: url)
+            }
             let certQuery: [String: Any] = [
                 kSecClass as String: kSecClassCertificate,
                 kSecAttrLabel as String: tag
@@ -72,16 +76,41 @@ public final class IdentityStore: @unchecked Sendable {
         }
     }
 
-    private func ensureTempKeychain() throws -> SecKeychain? {
-        guard ephemeral else { return nil }
+    private func persistentKeychainURL() throws -> URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = appSupport.appendingPathComponent("TwoWay", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let safeTag = tag.replacingOccurrences(of: "/", with: "_")
+        return dir.appendingPathComponent("\(safeTag).keychain-db")
+    }
+
+    private func ensureKeychain() throws -> SecKeychain {
         if let kc = tempKeychain { return kc }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("twoway-\(UUID().uuidString).keychain-db")
+        let url: URL = if ephemeral {
+            FileManager.default.temporaryDirectory.appendingPathComponent("twoway-\(UUID().uuidString).keychain-db")
+        } else {
+            try persistentKeychainURL()
+        }
         var kc: SecKeychain?
-        let status = SecKeychainCreate(url.path, 4, "test", false, nil, &kc)
+        if !ephemeral && FileManager.default.fileExists(atPath: url.path) {
+            let openStatus = SecKeychainOpen(url.path, &kc)
+            if openStatus == errSecSuccess, let opened = kc {
+                let unlockStatus = SecKeychainUnlock(opened, 6, "twoway", true)
+                if unlockStatus == errSecSuccess {
+                    self.tempKeychain = opened
+                    self.tempKeychainURL = url
+                    return opened
+                }
+            }
+            try? FileManager.default.removeItem(at: url)
+            kc = nil
+        }
+        let pass = ephemeral ? "test" : "twoway"
+        let status = SecKeychainCreate(url.path, UInt32(pass.utf8.count), pass, false, nil, &kc)
         guard status == errSecSuccess, let created = kc else {
             throw IdentityError.keychainError(status)
         }
-        SecKeychainUnlock(created, 4, "test", true)
+        SecKeychainUnlock(created, UInt32(pass.utf8.count), pass, true)
         self.tempKeychain = created
         self.tempKeychainURL = url
         return created
@@ -121,11 +150,11 @@ public final class IdentityStore: @unchecked Sendable {
     }
 
     private func generateAndStoreIdentity() throws -> DeviceIdentity {
-        let kc = try ensureTempKeychain()
+        let kc: SecKeychain? = try ensureKeychain()
 
         let tagData = tag.data(using: .utf8)!
         let privateAttrs: [String: Any] = [
-            kSecAttrIsPermanent as String: !ephemeral,
+            kSecAttrIsPermanent as String: false,
             kSecAttrApplicationTag as String: tagData,
             kSecAttrLabel as String: tag
         ]

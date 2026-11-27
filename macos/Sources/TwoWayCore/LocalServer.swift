@@ -1,6 +1,6 @@
 import Foundation
 import Network
-import Security
+@preconcurrency import Security
 import CryptoKit
 
 public struct ConnectedPhone: Identifiable, Sendable {
@@ -82,7 +82,7 @@ public final class LocalServer: ObservableObject {
         }
     }
 
-    public func start(identity: SecIdentity, advertiseBonjour: Bool = true) throws {
+    public func start(identity: SecIdentity, advertiseBonjour: Bool = true, preferredPort: UInt16? = 8899) throws {
         stop()
 
         let tlsOptions = NWProtocolTLS.Options()
@@ -101,7 +101,8 @@ public final class LocalServer: ObservableObject {
         params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
         params.allowLocalEndpointReuse = true
 
-        let listener = try NWListener(using: params, on: .any)
+        let targetPort: NWEndpoint.Port = preferredPort.flatMap { NWEndpoint.Port(rawValue: $0) } ?? .any
+        let listener = try NWListener(using: params, on: targetPort)
         if advertiseBonjour {
             listener.service = NWListener.Service(name: Host.current().localizedName ?? "TwoWay Mac", type: "_twoway._tcp")
         }
@@ -113,8 +114,13 @@ public final class LocalServer: ObservableObject {
                 case .ready:
                     self.isListening = true
                     self.boundPort = listener.port?.rawValue ?? 0
-                    self.appendLog("NWListener ready on dynamic port \(self.boundPort) (TLS 1.3 + WebSocket)")
+                    self.appendLog("NWListener ready on port \(self.boundPort) (TLS 1.3 + WebSocket)")
                 case .failed(let error):
+                    if preferredPort != nil {
+                        self.appendLog("Preferred port \(preferredPort!) busy, falling back to dynamic port")
+                        try? self.start(identity: identity, advertiseBonjour: advertiseBonjour, preferredPort: nil)
+                        return
+                    }
                     self.isListening = false
                     self.appendLog("NWListener failed: \(error.localizedDescription)")
                 case .cancelled:
@@ -706,7 +712,10 @@ public final class LocalServer: ObservableObject {
 
     private func appendLog(_ line: String) {
         let ts = ISO8601DateFormatter().string(from: Date())
-        logs.append("[\(ts)] \(line)")
+        let entry = "[\(ts)] \(line)"
+        print(entry)
+        fflush(stdout)
+        logs.append(entry)
         if logs.count > 100 {
             logs.removeFirst(logs.count - 100)
         }
