@@ -61,6 +61,9 @@ class NotificationBridgeService : NotificationListenerService() {
             packageManager.getApplicationLabel(ai).toString()
         }.getOrDefault(item.packageName)
 
+        NotificationFilterStore.recordSeenApp(applicationContext, item.packageName, appName)
+        if (NotificationFilterStore.isMuted(applicationContext, item.packageName)) return
+
         val iconHash = loadAndCacheAppIcon(item.packageName)
 
         val actionsList = notif.actions?.toList().orEmpty()

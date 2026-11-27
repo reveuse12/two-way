@@ -188,6 +188,20 @@ object WireCodec {
         return encodeEnvelope(sequenceId, "syncDigest", obj)
     }
 
+    fun openUrl(sequenceId: Long, url: String): String {
+        val obj = JSONObject().apply {
+            put("url", url)
+        }
+        return encodeEnvelope(sequenceId, "openUrl", obj)
+    }
+
+    fun findPhone(sequenceId: Long, durationSeconds: Int = 8): String {
+        val obj = JSONObject().apply {
+            put("durationSeconds", durationSeconds)
+        }
+        return encodeEnvelope(sequenceId, "findPhone", obj)
+    }
+
     fun parsePayloadType(json: String): Pair<String, JSONObject>? {
         val root = runCatching { JSONObject(json) }.getOrNull() ?: return null
         val payload = root.optJSONObject("payload") ?: return null

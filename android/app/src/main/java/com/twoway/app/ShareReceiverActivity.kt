@@ -19,6 +19,13 @@ class ShareReceiverActivity : Activity() {
                 if (bytes != null) {
                     ConnectionHub.activeClient?.sendFile(name, mime, bytes)
                 }
+            } else {
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+                if (sharedText.startsWith("http://", ignoreCase = true) ||
+                    sharedText.startsWith("https://", ignoreCase = true)
+                ) {
+                    ConnectionHub.activeClient?.sendOpenUrl(sharedText)
+                }
             }
         }
         finish()

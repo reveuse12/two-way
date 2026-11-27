@@ -40,6 +40,8 @@ public enum WirePayload: Codable, Sendable {
     case syncDigest(SyncDigestPayload)
     case unpair(UnpairPayload)
     case error(ErrorPayload)
+    case findPhone(FindPhonePayload)
+    case openUrl(OpenUrlPayload)
 }
 
 public struct PingPayload: Codable, Sendable {
@@ -376,5 +378,19 @@ public struct SyncDigestPayload: Codable, Sendable {
     public let activeNotificationKeys: [String]
     public init(activeNotificationKeys: [String]) {
         self.activeNotificationKeys = activeNotificationKeys
+    }
+}
+
+public struct FindPhonePayload: Codable, Sendable {
+    public let durationSeconds: Int
+    public init(durationSeconds: Int = 8) {
+        self.durationSeconds = durationSeconds
+    }
+}
+
+public struct OpenUrlPayload: Codable, Sendable {
+    public let url: String
+    public init(url: String) {
+        self.url = url
     }
 }

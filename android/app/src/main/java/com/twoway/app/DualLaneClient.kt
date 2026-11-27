@@ -4,6 +4,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.media.RingtoneManager
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -192,6 +197,11 @@ class DualLaneClient(
         sendOrQueue { seq -> WireCodec.callEvent(seq, callId, state, callerName, callerNumber) }
     }
 
+    fun sendOpenUrl(url: String) {
+        val sent = sendOrQueue { seq -> WireCodec.openUrl(seq, url) }
+        if (sent) onLog("Sent link to Mac: $url")
+    }
+
     fun sendFile(fileName: String, mimeType: String, bytes: ByteArray) {
         val ws = controlSocket ?: run {
             onLog("Cannot send file: Control Lane not connected")
@@ -306,6 +316,49 @@ class DualLaneClient(
                 }
                 onLog("Mac Error $code: ${obj.optString("message")}")
             }
+            "openUrl" -> {
+                val url = obj.optString("url")
+                if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
+                    val ctx = context ?: return
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    runCatching { ctx.startActivity(intent) }
+                    onLog("Opened link from Mac: $url")
+                }
+            }
+            "findPhone" -> {
+                val sec = obj.optInt("durationSeconds", 8).coerceIn(1, 20)
+                playFindPhoneAlarm(sec)
+                onLog("Ringing phone for ${sec}s (Find My Phone)")
+            }
+        }
+    }
+
+    private fun playFindPhoneAlarm(durationSeconds: Int) {
+        val ctx = context ?: return
+        runCatching {
+            val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: return
+            val player = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                setDataSource(ctx, ringtoneUri)
+                isLooping = true
+                prepare()
+                start()
+            }
+            scheduler.schedule({
+                runCatching {
+                    if (player.isPlaying) player.stop()
+                    player.release()
+                }
+            }, durationSeconds.toLong(), TimeUnit.SECONDS)
         }
     }
 

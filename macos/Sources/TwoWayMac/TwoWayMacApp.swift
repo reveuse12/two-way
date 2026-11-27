@@ -3,6 +3,8 @@ import TwoWayCore
 import AppKit
 import Combine
 import UserNotifications
+import ServiceManagement
+import UniformTypeIdentifiers
 
 @main
 struct TwoWayMacApp: App {
@@ -41,6 +43,15 @@ struct TwoWayMacApp: App {
                 viewModel.sendCurrentClipboard()
             }
             .disabled(viewModel.server.connectedPhones.isEmpty)
+            Button("Ring Phone (Find My Phone)") {
+                viewModel.server.sendFindPhone()
+            }
+            .disabled(viewModel.server.connectedPhones.isEmpty)
+            Divider()
+            Toggle("Launch at Login", isOn: Binding(
+                get: { viewModel.launchAtLogin },
+                set: { viewModel.setLaunchAtLogin($0) }
+            ))
             if let media = viewModel.server.latestMedia, !media.title.isEmpty {
                 Divider()
                 Text("\(media.title) — \(media.artist)")
@@ -76,17 +87,41 @@ final class LandingViewModel: ObservableObject {
     @Published var showPairingQR: Bool = true
     @Published var showLogs: Bool = false
     @Published var copiedURI: Bool = false
+    @Published var launchAtLogin: Bool = false
 
     private let identityStore = IdentityStore()
     private var cancellables = Set<AnyCancellable>()
     private var started = false
 
     init() {
+        launchAtLogin = SMAppService.mainApp.status == .enabled
         server.objectWillChange
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        } catch {
+            errorMessage = "Launch at Login: \(error.localizedDescription)"
+        }
+    }
+
+    func sendClipboardURL(to deviceId: String? = nil) {
+        if let text = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           text.hasPrefix("http://") || text.hasPrefix("https://") {
+            server.sendOpenURL(text, to: deviceId)
+        } else {
+            errorMessage = "Copy an http:// or https:// link to your Mac clipboard first."
+        }
     }
 
     func startIfNeeded() {
@@ -237,7 +272,10 @@ struct LandingView: View {
                                 isSelected: server.selectedDeviceId == phone.id,
                                 onSelect: { server.selectPhone(phone.id) },
                                 onSendFile: { vm.pickAndSendFile(to: phone.id) },
+                                onDropFile: { url in try? server.offerFile(at: url, to: phone.id) },
                                 onSyncClipboard: { vm.sendCurrentClipboard() },
+                                onRingPhone: { server.sendFindPhone(to: phone.id) },
+                                onSendLink: { vm.sendClipboardURL(to: phone.id) },
                                 onDisconnect: { server.disconnectPhone(deviceId: phone.id) }
                             )
                         }
@@ -507,8 +545,13 @@ private struct ConnectedPhoneCard: View {
     let isSelected: Bool
     let onSelect: () -> Void
     let onSendFile: () -> Void
+    let onDropFile: (URL) -> Void
     let onSyncClipboard: () -> Void
+    let onRingPhone: () -> Void
+    let onSendLink: () -> Void
     let onDisconnect: () -> Void
+
+    @State private var isDropTargeted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -551,12 +594,35 @@ private struct ConnectedPhoneCard: View {
             HStack(spacing: 8) {
                 Button("Send File...", action: onSendFile)
                     .buttonStyle(.borderedProminent)
-                Button("Send Mac Clipboard", action: onSyncClipboard)
+                Button("Send Clipboard", action: onSyncClipboard)
+                    .buttonStyle(.bordered)
+                Button("Ring Phone", action: onRingPhone)
+                    .buttonStyle(.bordered)
+                Button("Open Link", action: onSendLink)
                     .buttonStyle(.bordered)
             }
+
+            Text(isDropTargeted ? "Drop file to send to \(phone.deviceName)" : "Tip: Drag & drop any file here to send wirelessly")
+                .font(.caption2)
+                .foregroundStyle(isDropTargeted ? Color.green : .secondary)
         }
         .padding(12)
-        .background(.quaternary.opacity(0.35))
+        .background(isDropTargeted ? Color.green.opacity(0.10) : Color.secondary.opacity(0.08))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(isDropTargeted ? Color.green : Color.clear, lineWidth: 1.5)
+        )
         .clipShape(RoundedRectangle(cornerRadius: 12))
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            guard let provider = providers.first else { return false }
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                if let url {
+                    DispatchQueue.main.async {
+                        onDropFile(url)
+                    }
+                }
+            }
+            return true
+        }
     }
 }

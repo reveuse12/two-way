@@ -24,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
@@ -480,6 +481,67 @@ fun TwoWayLandingPage(
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text("Sync Clipboard")
+                }
+            }
+
+            // Per-App Notification Filter
+            val ctx = LocalContext.current
+            var showFilter by remember { mutableStateOf(false) }
+            var seenApps by remember(showFilter) { mutableStateOf(NotificationFilterStore.getSeenApps(ctx)) }
+            OutlinedCard(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFFF8FAFC)),
+                border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Notification Filter (${seenApps.size} apps)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        TextButton(
+                            onClick = {
+                                showFilter = !showFilter
+                                if (showFilter) seenApps = NotificationFilterStore.getSeenApps(ctx)
+                            },
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Text(if (showFilter) "Hide" else "Manage")
+                        }
+                    }
+                    if (showFilter) {
+                        if (seenApps.isEmpty()) {
+                            Text(
+                                "Apps will appear here automatically once they post a notification.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            seenApps.forEach { (pkg, label) ->
+                                var enabled by remember(pkg) { mutableStateOf(!NotificationFilterStore.isMuted(ctx, pkg)) }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                    Switch(
+                                        checked = enabled,
+                                        onCheckedChange = { checked ->
+                                            enabled = checked
+                                            NotificationFilterStore.setMuted(ctx, pkg, !checked)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

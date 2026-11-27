@@ -2,6 +2,7 @@ import Foundation
 import Network
 @preconcurrency import Security
 import CryptoKit
+import AppKit
 
 public struct PairedDeviceRecord: Codable, Identifiable, Sendable {
     public let id: String
@@ -273,6 +274,21 @@ public final class LocalServer: ObservableObject {
         guard let conn = targetConnection(for: deviceId) else { return }
         sendEnvelope(.media(MediaControlPayload(command: command)), on: conn)
         appendLog("Sent Media command: \(command.rawValue)")
+    }
+
+    public func sendFindPhone(durationSeconds: Int = 8, to deviceId: String? = nil) {
+        guard let conn = targetConnection(for: deviceId) else { return }
+        sendEnvelope(.findPhone(FindPhonePayload(durationSeconds: durationSeconds)), on: conn)
+        appendLog("Sent Find Phone ring command (\(durationSeconds)s)")
+    }
+
+    public func sendOpenURL(_ urlString: String, to deviceId: String? = nil) {
+        guard let conn = targetConnection(for: deviceId),
+              let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return }
+        sendEnvelope(.openUrl(OpenUrlPayload(url: url.absoluteString)), on: conn)
+        appendLog("Sent Open URL to Android: \(url.absoluteString)")
     }
 
     public func sendCallAction(callId: String, action: CallActionPayload.Action, to deviceId: String? = nil) {
@@ -709,6 +725,14 @@ public final class LocalServer: ObservableObject {
             }
             pairedDeviceName = ""
             connection.cancel()
+
+        case .openUrl(let payload):
+            if let url = URL(string: payload.url),
+               let scheme = url.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                NSWorkspace.shared.open(url)
+                appendLog("Opened URL from Android: \(url.absoluteString)")
+            }
 
         default:
             break
