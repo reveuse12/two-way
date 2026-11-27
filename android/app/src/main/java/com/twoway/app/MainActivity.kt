@@ -11,29 +11,49 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
 
-private val TwoWayMonochromeColors = lightColorScheme(
-    primary = Color(0xFF000000),
+private val TwoWayLightColors = lightColorScheme(
+    primary = Color(0xFF0F172A),
     onPrimary = Color(0xFFFFFFFF),
-    secondary = Color(0xFF18181B),
+    primaryContainer = Color(0xFF0F172A),
+    onPrimaryContainer = Color(0xFFFFFFFF),
+    secondary = Color(0xFF334155),
     onSecondary = Color(0xFFFFFFFF),
+    secondaryContainer = Color(0xFFF1F5F9),
+    onSecondaryContainer = Color(0xFF0F172A),
     background = Color(0xFFFFFFFF),
-    onBackground = Color(0xFF000000),
+    onBackground = Color(0xFF0F172A),
     surface = Color(0xFFFFFFFF),
-    onSurface = Color(0xFF000000),
-    surfaceVariant = Color(0xFFF4F4F5),
-    onSurfaceVariant = Color(0xFF18181B),
-    outline = Color(0xFFD4D4D8)
+    onSurface = Color(0xFF0F172A),
+    surfaceVariant = Color(0xFFF8FAFC),
+    onSurfaceVariant = Color(0xFF475569),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFF8FAFC),
+    surfaceContainer = Color(0xFFF1F5F9),
+    surfaceContainerHigh = Color(0xFFE2E8F0),
+    surfaceContainerHighest = Color(0xFFCBD5E1),
+    outline = Color(0xFFE2E8F0),
+    outlineVariant = Color(0xFFF1F5F9)
 )
 
 class MainActivity : ComponentActivity() {
@@ -41,20 +61,20 @@ class MainActivity : ComponentActivity() {
     private var mediaAndBatteryObserver: MediaAndBatteryObserver? = null
     private var hasNotifAccessState by mutableStateOf(false)
     private var hasPostNotifState by mutableStateOf(false)
+    private var isPairedState by mutableStateOf(false)
+    private var pairedHostState by mutableStateOf("")
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         refreshPermissionStates()
-        addLog("POST_NOTIFICATIONS granted=$granted")
+        addLog("Alerts permission: ${if (granted) "granted" else "denied"}")
     }
 
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
-        if (uri != null) {
-            sendPickedFile(uri)
-        }
+        if (uri != null) sendPickedFile(uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -64,27 +84,37 @@ class MainActivity : ComponentActivity() {
         mediaAndBatteryObserver = observer
 
         SpikeState.onClipboardCaptured = { text, latency ->
-            addLog("Trampoline read (${latency}ms): \"$text\"")
+            addLog("Sent clipboard (${latency}ms): \"$text\"")
         }
         SpikeState.onServiceStatus = { status ->
             if (status == "PAIRED") {
+                isPairedState = true
                 observer.start()
             } else {
                 addLog(status)
             }
         }
-        SpikeState.onMediaCommand = { cmd ->
-            observer.executeCommand(cmd)
-        }
+        SpikeState.onMediaCommand = { cmd -> observer.executeCommand(cmd) }
 
         refreshPermissionStates()
+        handleDeepLink(intent)
+
+        // Auto-reconnect if already paired earlier and no deep link provided
+        if (ConnectionHub.activeClient == null) {
+            PairedMacStore.load(this)?.let { saved ->
+                connectWithParams(saved, saveOnConnect = false)
+            }
+        }
 
         setContent {
-            MaterialTheme(colorScheme = TwoWayMonochromeColors) {
+            MaterialTheme(colorScheme = TwoWayLightColors) {
                 TwoWayLandingPage(
                     logs = logsState,
+                    isPaired = isPairedState,
+                    pairedHost = pairedHostState,
                     hasNotificationAccess = hasNotifAccessState,
                     hasPostNotifications = hasPostNotifState,
+                    onScanQr = { startQrScanner() },
                     onRequestPostNotifications = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -96,11 +126,11 @@ class MainActivity : ComponentActivity() {
                     onOpenBatterySettings = {
                         startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                     },
-                    onTestTrampoline = {
-                        startActivity(Intent(this, ClipboardTrampolineActivity::class.java))
-                    },
                     onStartService = {
                         startForegroundService(Intent(this, SyncForegroundService::class.java))
+                    },
+                    onTestTrampoline = {
+                        startActivity(Intent(this, ClipboardTrampolineActivity::class.java))
                     },
                     onPickAndSendFile = {
                         filePickerLauncher.launch(arrayOf("*/*"))
@@ -108,19 +138,83 @@ class MainActivity : ComponentActivity() {
                     onConnectMac = { rawUri ->
                         val parsed = PairingParser.parse(rawUri)
                         if (parsed == null) {
-                            addLog("Invalid pairing URI")
+                            addLog("Invalid twoway://pair URI")
                         } else {
-                            addLog("Connecting to ${parsed.ip}:${parsed.port}...")
-                            ConnectionHub.activeClient?.close()
-                            val client = DualLaneClient(applicationContext, parsed) { msg ->
-                                runOnUiThread { addLog(msg) }
-                            }
-                            ConnectionHub.activeClient = client
-                            client.connect()
+                            connectWithParams(parsed, saveOnConnect = true)
                         }
+                    },
+                    onDisconnect = {
+                        PairedMacStore.clear(this)
+                        ConnectionHub.activeClient?.close()
+                        ConnectionHub.activeClient = null
+                        isPairedState = false
+                        pairedHostState = ""
+                        addLog("Disconnected from Mac")
                     }
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleDeepLink(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPermissionStates()
+    }
+
+    private fun handleDeepLink(intent: Intent?) {
+        val uriStr = intent?.data?.toString() ?: return
+        val parsed = PairingParser.parse(uriStr) ?: return
+        connectWithParams(parsed, saveOnConnect = true)
+    }
+
+    private fun startQrScanner() {
+        val options = GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .build()
+        val scanner = GmsBarcodeScanning.getClient(this, options)
+        scanner.startScan()
+            .addOnSuccessListener { barcode ->
+                val raw = barcode.rawValue.orEmpty()
+                val parsed = PairingParser.parse(raw)
+                if (parsed != null) {
+                    connectWithParams(parsed, saveOnConnect = true)
+                } else {
+                    addLog("QR is not a TwoWay pairing code")
+                }
+            }
+            .addOnFailureListener { err ->
+                addLog("QR scan unavailable (${err.localizedMessage}); use Paste URI")
+            }
+    }
+
+    private fun connectWithParams(params: PairingParams, saveOnConnect: Boolean) {
+        if (saveOnConnect) {
+            PairedMacStore.save(this, params)
+        }
+        pairedHostState = "${params.ip}:${params.port}"
+        addLog("Connecting to $pairedHostState...")
+        ConnectionHub.activeClient?.close()
+        val client = DualLaneClient(applicationContext, params) { msg ->
+            runOnUiThread { addLog(msg) }
+        }
+        ConnectionHub.activeClient = client
+        client.connect()
+    }
+
+    private fun refreshPermissionStates() {
+        hasNotifAccessState = NotificationManagerCompat
+            .getEnabledListenerPackages(this)
+            .contains(packageName)
+        hasPostNotifState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
         }
     }
 
@@ -137,25 +231,11 @@ class MainActivity : ComponentActivity() {
         ConnectionHub.activeClient?.sendFile(name, mime, bytes)
     }
 
-    override fun onResume() {
-        super.onResume()
-        refreshPermissionStates()
-    }
-
-    private fun refreshPermissionStates() {
-        hasNotifAccessState = NotificationManagerCompat
-            .getEnabledListenerPackages(this)
-            .contains(packageName)
-        hasPostNotifState = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
-                PackageManager.PERMISSION_GRANTED
-        } else {
-            true
-        }
-    }
-
     private fun addLog(line: String) {
-        logsState.add(line)
+        logsState.add(0, line)
+        if (logsState.size > 60) {
+            logsState.removeAt(logsState.lastIndex)
+        }
     }
 
     override fun onDestroy() {
@@ -168,84 +248,240 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun TwoWayLandingPage(
     logs: List<String>,
+    isPaired: Boolean,
+    pairedHost: String,
     hasNotificationAccess: Boolean,
     hasPostNotifications: Boolean,
+    onScanQr: () -> Unit,
     onRequestPostNotifications: () -> Unit,
     onOpenNotificationAccess: () -> Unit,
     onOpenBatterySettings: () -> Unit,
-    onTestTrampoline: () -> Unit,
     onStartService: () -> Unit,
+    onTestTrampoline: () -> Unit,
     onPickAndSendFile: () -> Unit,
-    onConnectMac: (String) -> Unit
+    onConnectMac: (String) -> Unit,
+    onDisconnect: () -> Unit
 ) {
+    var showPasteUri by remember { mutableStateOf(false) }
     var pairUri by remember { mutableStateOf("") }
+    var setupExpanded by remember(hasNotificationAccess, hasPostNotifications) {
+        mutableStateOf(!hasNotificationAccess || !hasPostNotifications)
+    }
 
-    Surface(modifier = Modifier.fillMaxSize()) {
+    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .statusBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Text("TwoWay", style = MaterialTheme.typography.headlineLarge)
-            Text(
-                "Phase 2 — Clipboard, Media Controls, Battery & Guided Setup",
-                style = MaterialTheme.typography.bodyMedium
-            )
-
-            // 4-Step Progressive Permission Checklist
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Setup Checklist", style = MaterialTheme.typography.titleSmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = onOpenNotificationAccess) {
-                            Text(if (hasNotificationAccess) "✓ Notification Access" else "1. Notification Access")
-                        }
-                        OutlinedButton(onClick = onRequestPostNotifications) {
-                            Text(if (hasPostNotifications) "✓ Alerts" else "2. Alerts")
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = onOpenBatterySettings) {
-                            Text("3. Battery Unrestricted")
-                        }
-                        OutlinedButton(onClick = onStartService) {
-                            Text("4. Start Sync Service")
-                        }
-                    }
-                }
-            }
-
-            OutlinedTextField(
-                value = pairUri,
-                onValueChange = { pairUri = it },
-                label = { Text("Paste twoway://pair?... URI from Mac") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { onConnectMac(pairUri) }) {
-                    Text("Pair & Connect")
-                }
-                OutlinedButton(onClick = onPickAndSendFile) {
-                    Text("Send File")
-                }
-                OutlinedButton(onClick = onTestTrampoline) {
-                    Text("Copy to Mac")
-                }
-            }
-
-            HorizontalDivider()
-            Text("Logs", style = MaterialTheme.typography.titleMedium)
-
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+            // Header + Live Connection Pill
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                Column {
+                    Text(
+                        "TwoWay",
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        "Android ↔ MacBook",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (isPaired) Color(0xFFECFDF5) else Color(0xFFF1F5F9),
+                    border = BorderStroke(1.dp, if (isPaired) Color(0xFFA7F3D0) else Color(0xFFE2E8F0))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (isPaired) Color(0xFF10B981) else Color(0xFF94A3B8))
+                        )
+                        Text(
+                            if (isPaired) "Connected" else "Not Paired",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isPaired) Color(0xFF065F46) else Color(0xFF475569)
+                        )
+                    }
+                }
+            }
+
+            // Permissions Setup Card (auto-collapses once Notification & Alerts are granted)
+            OutlinedCard(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFFF8FAFC)),
+                border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            if (hasNotificationAccess && hasPostNotifications) "✓ Permissions Ready" else "Setup Required",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        TextButton(onClick = { setupExpanded = !setupExpanded }, contentPadding = PaddingValues(0.dp)) {
+                            Text(if (setupExpanded) "Hide" else "Manage")
+                        }
+                    }
+
+                    if (setupExpanded) {
+                        SetupRow("Notification Access", hasNotificationAccess, onOpenNotificationAccess)
+                        SetupRow("Show Alerts", hasPostNotifications, onRequestPostNotifications)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = onOpenBatterySettings,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp)
+                            ) { Text("Battery Unrestricted", style = MaterialTheme.typography.labelMedium) }
+                            OutlinedButton(
+                                onClick = onStartService,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp)
+                            ) { Text("Start Background", style = MaterialTheme.typography.labelMedium) }
+                        }
+                    }
+                }
+            }
+
+            // Pairing / Connection Card
+            OutlinedCard(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFFFFFFFF)),
+                border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (isPaired) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text("Paired Mac", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(pairedHost, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            }
+                            TextButton(onClick = onDisconnect) {
+                                Text("Disconnect", color = Color(0xFFDC2626))
+                            }
+                        }
+                    } else {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = onScanQr,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Scan Mac QR Code")
+                            }
+                            OutlinedButton(
+                                onClick = { showPasteUri = !showPasteUri },
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text(if (showPasteUri) "Hide" else "Paste URI")
+                            }
+                        }
+
+                        if (showPasteUri) {
+                            OutlinedTextField(
+                                value = pairUri,
+                                onValueChange = { pairUri = it },
+                                label = { Text("twoway://pair?...") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            Button(
+                                onClick = { onConnectMac(pairUri) },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Connect")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Quick Actions
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = onPickAndSendFile,
+                    modifier = Modifier.weight(1f).height(48.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Send File to Mac")
+                }
+                OutlinedButton(
+                    onClick = onTestTrampoline,
+                    modifier = Modifier.weight(1f).height(48.dp),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Sync Clipboard")
+                }
+            }
+
+            // Activity Feed
+            Text("Activity", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFFF8FAFC))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (logs.isEmpty()) {
+                    item {
+                        Text(
+                            "No activity yet. Pair with your Mac to mirror notifications and files.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
                 items(logs) { line ->
                     Text(line, style = MaterialTheme.typography.bodySmall)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SetupRow(title: String, enabled: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            if (enabled) "✓ $title" else "• $title",
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (enabled) Color(0xFF065F46) else Color(0xFF0F172A)
+        )
+        if (!enabled) {
+            TextButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                Text("Enable")
             }
         }
     }

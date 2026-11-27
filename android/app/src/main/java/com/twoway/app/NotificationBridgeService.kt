@@ -41,8 +41,18 @@ class NotificationBridgeService : NotificationListenerService() {
         val extras = notif.extras ?: Bundle()
 
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
-        val body = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        val body = (extras.getCharSequence(Notification.EXTRA_TEXT)
+            ?: extras.getCharSequence(Notification.EXTRA_BIG_TEXT)
+            ?: extras.getCharSequence(Notification.EXTRA_SUB_TEXT))?.toString().orEmpty()
         if (title.isEmpty() && body.isEmpty()) return
+
+        if (ConnectionHub.activeClient == null) {
+            PairedMacStore.load(applicationContext)?.let { saved ->
+                val client = DualLaneClient(applicationContext, saved) { }
+                ConnectionHub.activeClient = client
+                client.connect()
+            }
+        }
 
         val appName = runCatching {
             val ai = packageManager.getApplicationInfo(item.packageName, 0)

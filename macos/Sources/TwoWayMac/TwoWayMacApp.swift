@@ -124,20 +124,27 @@ struct LandingView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 2) {
                     Text("TwoWay")
-                        .font(.largeTitle.bold())
-                    Text("Phase 1 — P2P Control & Bulk Lanes, Notification Reply, File Drop")
-                        .font(.subheadline)
+                        .font(.title.bold())
+                    Text("MacBook ↔ Android")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Label(
-                    vm.server.isListening ? "Listening :\(vm.server.boundPort)" : "Offline",
-                    systemImage: vm.server.isListening ? "checkmark.circle.fill" : "xmark.circle"
-                )
-                .foregroundStyle(vm.server.isListening ? .green : .red)
-                .font(.headline)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(vm.server.connectedClients > 0 ? Color.green : (vm.server.isListening ? Color.orange : Color.red))
+                        .frame(width: 8, height: 8)
+                    Text(vm.server.connectedClients > 0
+                         ? "Connected (\(vm.server.pairedDeviceName.isEmpty ? "Phone" : vm.server.pairedDeviceName))"
+                         : (vm.server.isListening ? "Ready :\(vm.server.boundPort)" : "Offline"))
+                        .font(.caption.weight(.medium))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.quaternary.opacity(0.6))
+                .clipShape(Capsule())
             }
 
             if let err = vm.errorMessage {
