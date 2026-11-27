@@ -5,28 +5,44 @@ import AppKit
 @main
 struct TwoWayMacApp: App {
     @StateObject private var viewModel = LandingViewModel()
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        WindowGroup("TwoWay — Phase 1") {
+        WindowGroup("TwoWay", id: "main") {
             LandingView(vm: viewModel)
-                .frame(minWidth: 580, minHeight: 660)
+                .frame(minWidth: 560, minHeight: 620)
                 .onAppear {
                     viewModel.startIfNeeded()
                 }
         }
-        MenuBarExtra("TwoWay", systemImage: viewModel.server.isListening ? "arrow.left.arrow.right.circle.fill" : "arrow.left.arrow.right.circle") {
-            Text(viewModel.server.isListening ? "Listening on port \(viewModel.server.boundPort)" : "Stopped")
-            Text("Connected clients: \(viewModel.server.connectedClients)")
-            if !viewModel.server.pairedDeviceName.isEmpty {
-                Text("Paired: \(viewModel.server.pairedDeviceName)")
+        MenuBarExtra("TwoWay", systemImage: viewModel.server.connectedPhones.isEmpty
+                     ? "arrow.left.arrow.right.circle"
+                     : "arrow.left.arrow.right.circle.fill") {
+            if viewModel.server.connectedPhones.isEmpty {
+                Text(viewModel.server.isListening ? "Ready on port \(viewModel.server.boundPort)" : "Offline")
+            } else {
+                ForEach(Array(viewModel.server.connectedPhones.values)) { phone in
+                    let bat = phone.battery.map { " • \($0.levelPercent)%\($0.isCharging ? "⚡" : "")" } ?? ""
+                    Text("\(phone.deviceName)\(bat)")
+                }
             }
-            if let bat = viewModel.server.latestBattery {
-                Text("Battery: \(bat.levelPercent)% \(bat.isCharging ? "⚡" : "") (\(bat.networkType.uppercased()))")
+            Divider()
+            Button("Open TwoWay Window") {
+                NSApp.activate(ignoringOtherApps: true)
+                openWindow(id: "main")
             }
+            Button("Send File to Phone...") {
+                viewModel.pickAndSendFile()
+            }
+            .disabled(viewModel.server.connectedPhones.isEmpty)
+            Button("Send Mac Clipboard") {
+                viewModel.sendCurrentClipboard()
+            }
+            .disabled(viewModel.server.connectedPhones.isEmpty)
             if let media = viewModel.server.latestMedia, !media.title.isEmpty {
                 Divider()
                 Text("\(media.title) — \(media.artist)")
-                Button(media.isPlaying ? "Pause" : "Play") {
+                Button(media.isPlaying ? "Pause Media" : "Play Media") {
                     viewModel.server.sendMediaCommand(media.isPlaying ? .pause : .play)
                 }
                 Button("Next Track") {
@@ -34,10 +50,6 @@ struct TwoWayMacApp: App {
                 }
             }
             Divider()
-            Button("Send File to Phone...") {
-                viewModel.pickAndSendFile()
-            }
-            .disabled(viewModel.server.connectedClients == 0)
             Button("Check for Updates...") {
                 viewModel.updater.checkForUpdates()
             }
@@ -59,6 +71,8 @@ final class LandingViewModel: ObservableObject {
     @Published var pairURI: String = ""
     @Published var errorMessage: String?
     @Published var replyDrafts: [String: String] = [:]
+    @Published var showPairingQR: Bool = true
+    @Published var showLogs: Bool = false
 
     private let identityStore = IdentityStore()
     private var started = false
@@ -104,14 +118,20 @@ final class LandingViewModel: ObservableObject {
         NSPasteboard.general.setString(pairURI, forType: .string)
     }
 
-    func pickAndSendFile() {
+    func sendCurrentClipboard() {
+        if let text = NSPasteboard.general.string(forType: .string), !text.isEmpty {
+            server.sendClipboardText(text)
+        }
+    }
+
+    func pickAndSendFile(to deviceId: String? = nil) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             do {
-                try server.offerFile(at: url)
+                try server.offerFile(at: url, to: deviceId)
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -123,158 +143,192 @@ struct LandingView: View {
     @ObservedObject var vm: LandingViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("TwoWay")
-                        .font(.title.bold())
-                    Text("MacBook ↔ Android")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(vm.server.connectedClients > 0 ? Color.green : (vm.server.isListening ? Color.orange : Color.red))
-                        .frame(width: 8, height: 8)
-                    Text(vm.server.connectedClients > 0
-                         ? "Connected (\(vm.server.pairedDeviceName.isEmpty ? "Phone" : vm.server.pairedDeviceName))"
-                         : (vm.server.isListening ? "Ready :\(vm.server.boundPort)" : "Offline"))
-                        .font(.caption.weight(.medium))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(.quaternary.opacity(0.6))
-                .clipShape(Capsule())
-            }
-
-            if let err = vm.errorMessage {
-                Text(err)
-                    .foregroundStyle(.red)
-                    .font(.caption)
-            }
-
-            HStack(alignment: .top, spacing: 20) {
-                Group {
-                    if let qr = vm.qrImage {
-                        Image(nsImage: qr)
-                            .interpolation(.none)
-                            .resizable()
-                            .frame(width: 150, height: 150)
-                            .background(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                    } else {
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(.quaternary)
-                            .frame(width: 150, height: 150)
-                            .overlay(ProgressView())
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Local IP: \(PairingQR.localWiFiIPv4() ?? "Unavailable")")
-                    Text("Connected: \(vm.server.connectedClients) \(vm.server.pairedDeviceName.isEmpty ? "" : "(\(vm.server.pairedDeviceName))")")
-                    if vm.server.connectedPhones.count > 1 {
-                        HStack(spacing: 6) {
-                            ForEach(Array(vm.server.connectedPhones.values)) { phone in
-                                Button(phone.deviceName) {
-                                    vm.server.selectPhone(phone.id)
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                        }
-                    }
-                    if let bat = vm.server.latestBattery {
-                        Text("Phone Battery: \(bat.levelPercent)% \(bat.isCharging ? "⚡" : "") • \(bat.networkType.uppercased())")
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                // Header
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("TwoWay")
+                            .font(.title.bold())
+                        Text("MacBook ↔ Android")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Text("ECDSA P-256 SHA-256:")
-                        .font(.caption.bold())
-                    Text(vm.fingerprint.isEmpty ? "Generating..." : vm.fingerprint)
-                        .font(.system(.caption2, design: .monospaced))
-                        .textSelection(.enabled)
-                        .lineLimit(2)
+                    Spacer()
 
+                    Button(vm.showPairingQR ? "Hide QR" : "Pair Device") {
+                        vm.showPairingQR.toggle()
+                        if vm.showPairingQR { vm.refreshQR() }
+                    }
+                    .buttonStyle(.bordered)
+
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(!vm.server.connectedPhones.isEmpty ? Color.green : (vm.server.isListening ? Color.orange : Color.red))
+                            .frame(width: 8, height: 8)
+                        Text(!vm.server.connectedPhones.isEmpty
+                             ? "\(vm.server.connectedPhones.count) Connected"
+                             : (vm.server.isListening ? "Ready :\(vm.server.boundPort)" : "Offline"))
+                            .font(.caption.weight(.medium))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.quaternary.opacity(0.6))
+                    .clipShape(Capsule())
+                }
+
+                if let err = vm.errorMessage {
+                    Text(err)
+                        .foregroundStyle(.red)
+                        .font(.caption)
+                }
+
+                // Connected Devices Section
+                if !vm.server.connectedPhones.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Connected Devices")
+                            .font(.headline)
+                        ForEach(Array(vm.server.connectedPhones.values)) { phone in
+                            ConnectedPhoneCard(
+                                phone: phone,
+                                isSelected: vm.server.selectedDeviceId == phone.id,
+                                onSelect: { vm.server.selectPhone(phone.id) },
+                                onSendFile: { vm.pickAndSendFile(to: phone.id) },
+                                onSyncClipboard: { vm.sendCurrentClipboard() },
+                                onDisconnect: { vm.server.disconnectPhone(deviceId: phone.id) }
+                            )
+                        }
+                    }
+                }
+
+                // Pairing QR Card (shown when disconnected or toggled open)
+                if vm.server.connectedPhones.isEmpty || vm.showPairingQR {
+                    HStack(alignment: .top, spacing: 18) {
+                        Group {
+                            if let qr = vm.qrImage {
+                                Image(nsImage: qr)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .frame(width: 140, height: 140)
+                                    .background(.white)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                            } else {
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(.quaternary)
+                                    .frame(width: 140, height: 140)
+                                    .overlay(ProgressView())
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Pair an Android Phone")
+                                .font(.headline)
+                            Text("Open TwoWay on Android and tap \"Scan Mac QR Code\" on the same Wi-Fi.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text("Local IP: \(PairingQR.localWiFiIPv4() ?? "Unavailable") • Port \(vm.server.boundPort)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+
+                            HStack {
+                                Button("Refresh QR") { vm.refreshQR() }
+                                Button("Copy Pair URI") { vm.copyPairURI() }
+                                    .disabled(vm.pairURI.isEmpty)
+                            }
+                            .padding(.top, 2)
+                        }
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.35))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+
+                // Incoming Call HUD
+                if let call = vm.server.latestCall {
                     HStack {
-                        Button("Refresh QR") { vm.refreshQR() }
-                        Button("Copy Pair URI") { vm.copyPairURI() }
-                            .disabled(vm.pairURI.isEmpty)
-                        Button("Send File...") { vm.pickAndSendFile() }
-                            .disabled(vm.server.connectedClients == 0)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Incoming Call • \(call.state.rawValue)")
+                                .font(.caption.bold())
+                            Text("\(call.callerName) \(call.callerNumber)")
+                                .font(.subheadline.bold())
+                        }
+                        Spacer()
+                        if call.canDecline {
+                            Button("Decline") { vm.server.sendCallAction(callId: call.callId, action: .decline) }
+                        }
+                        if call.canAnswer {
+                            Button("Answer") { vm.server.sendCallAction(callId: call.callId, action: .answer) }
+                                .buttonStyle(.borderedProminent)
+                        }
                     }
-                    .padding(.top, 4)
+                    .padding(12)
+                    .background(.green.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
-            }
 
-            ForEach(vm.server.pendingConfirmations) { pending in
-                HStack {
-                    VStack(alignment: .leading) {
-                        Text("Incoming guarded file: \(pending.offer.fileName)")
-                            .font(.caption.bold())
-                        Text("\(pending.offer.fileSize) bytes • Executable/archive confirmation required")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Reject") { vm.server.rejectIncomingFile(transferId: pending.id) }
-                    Button("Accept") { vm.server.acceptIncomingFile(transferId: pending.id) }
-                        .buttonStyle(.borderedProminent)
-                }
-                .padding(8)
-                .background(.orange.opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
-
-            if let call = vm.server.latestCall {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Incoming Call • \(call.state.rawValue)")
-                            .font(.caption.bold())
-                        Text("\(call.callerName) \(call.callerNumber)")
-                            .font(.subheadline.bold())
-                    }
-                    Spacer()
-                    if call.canDecline {
-                        Button("Decline") { vm.server.sendCallAction(callId: call.callId, action: .decline) }
-                    }
-                    if call.canAnswer {
-                        Button("Answer") { vm.server.sendCallAction(callId: call.callId, action: .answer) }
+                // Guarded File Confirmation
+                ForEach(vm.server.pendingConfirmations) { pending in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text("Incoming file: \(pending.offer.fileName)")
+                                .font(.caption.bold())
+                            Text("\(pending.offer.fileSize) bytes • Confirmation required for scripts/archives")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Reject") { vm.server.rejectIncomingFile(transferId: pending.id) }
+                        Button("Accept") { vm.server.acceptIncomingFile(transferId: pending.id) }
                             .buttonStyle(.borderedProminent)
                     }
+                    .padding(10)
+                    .background(.orange.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
-                .padding(10)
-                .background(.green.opacity(0.14))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
 
-            if let media = vm.server.latestMedia, !media.title.isEmpty {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(media.title).font(.caption.bold())
-                        Text(media.artist).font(.caption2).foregroundStyle(.secondary)
+                // Now Playing Media Controls
+                if let media = vm.server.latestMedia, !media.title.isEmpty {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(media.title).font(.subheadline.bold())
+                            Text(media.artist).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Prev") { vm.server.sendMediaCommand(.previous) }
+                        Button(media.isPlaying ? "Pause" : "Play") {
+                            vm.server.sendMediaCommand(media.isPlaying ? .pause : .play)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("Next") { vm.server.sendMediaCommand(.next) }
                     }
-                    Spacer()
-                    Button("Prev") { vm.server.sendMediaCommand(.previous) }
-                    Button(media.isPlaying ? "Pause" : "Play") {
-                        vm.server.sendMediaCommand(media.isPlaying ? .pause : .play)
-                    }
-                    Button("Next") { vm.server.sendMediaCommand(.next) }
+                    .padding(12)
+                    .background(.quaternary.opacity(0.35))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
-                .padding(8)
-                .background(.quaternary.opacity(0.4))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
 
-            if !vm.server.notifications.isEmpty {
-                Text("Mirrored Notifications")
-                    .font(.headline)
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
+                // Mirrored Notifications
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Mirrored Notifications")
+                        .font(.headline)
+                    if vm.server.notifications.isEmpty {
+                        Text("Notifications from your phone will appear here.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 6)
+                    } else {
                         ForEach(vm.server.notifications) { notif in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("\(notif.appName) • \(notif.title)")
-                                    .font(.caption.bold())
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("\(notif.appName) • \(notif.title)")
+                                        .font(.caption.bold())
+                                    Spacer()
+                                    Button("Dismiss") {
+                                        vm.server.dismissNotification(notificationKey: notif.notificationKey)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .font(.caption2)
+                                }
                                 Text(notif.isSensitive ? "[Sensitive notification: Content protected by Android]" : notif.body)
                                     .font(.caption)
                                 if let replySpec = notif.actions.first(where: { $0.isQuickReply }) {
@@ -295,34 +349,93 @@ struct LandingView: View {
                                             )
                                             vm.replyDrafts[notif.notificationKey] = ""
                                         }
+                                        .buttonStyle(.borderedProminent)
                                     }
                                 }
                             }
-                            .padding(8)
-                            .background(.quaternary.opacity(0.4))
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .padding(10)
+                            .background(.quaternary.opacity(0.35))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
                         }
                     }
                 }
-                .frame(maxHeight: 150)
+
+                // Collapsible Activity Logs
+                DisclosureGroup("Activity Logs (\(vm.server.logs.count))", isExpanded: $vm.showLogs) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(vm.server.logs, id: \.self) { line in
+                            Text(line)
+                                .font(.system(.caption2, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(.quaternary.opacity(0.3))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .font(.caption.bold())
+            }
+            .padding(20)
+        }
+    }
+}
+
+private struct ConnectedPhoneCard: View {
+    let phone: ConnectedPhone
+    let isSelected: Bool
+    let onSelect: () -> Void
+    let onSendFile: () -> Void
+    let onSyncClipboard: () -> Void
+    let onDisconnect: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: "iphone")
+                    .font(.title3)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(phone.deviceName)
+                            .font(.subheadline.bold())
+                        if isSelected {
+                            Text("Active")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.green.opacity(0.18))
+                                .foregroundStyle(Color.green)
+                                .clipShape(Capsule())
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Text("Android \(phone.osVersion)")
+                        if let bat = phone.battery {
+                            Text("• \(bat.levelPercent)%\(bat.isCharging ? " ⚡" : "")")
+                            Text("• \(bat.networkType.uppercased())")
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if !isSelected {
+                    Button("Select", action: onSelect)
+                        .buttonStyle(.bordered)
+                }
+                Button("Disconnect", role: .destructive, action: onDisconnect)
+                    .buttonStyle(.bordered)
             }
 
-            Text("Logs")
-                .font(.headline)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(vm.server.logs, id: \.self) { line in
-                        Text(line)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                    }
-                }
+            HStack(spacing: 8) {
+                Button("Send File...", action: onSendFile)
+                    .buttonStyle(.borderedProminent)
+                Button("Send Mac Clipboard", action: onSyncClipboard)
+                    .buttonStyle(.bordered)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(8)
-            .background(.quaternary.opacity(0.4))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
         }
-        .padding(20)
+        .padding(12)
+        .background(.quaternary.opacity(0.35))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 }

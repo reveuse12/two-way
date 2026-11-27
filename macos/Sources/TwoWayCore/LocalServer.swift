@@ -297,6 +297,18 @@ public final class LocalServer: ObservableObject {
         }
     }
 
+    public func disconnectPhone(deviceId: String) {
+        guard let conn = deviceConnections[deviceId] else { return }
+        sendEnvelope(.unpair(UnpairPayload(reason: "Disconnected by Mac")), on: conn)
+        conn.cancel()
+        appendLog("Disconnected \(connectedPhones[deviceId]?.deviceName ?? deviceId)")
+    }
+
+    public func dismissNotification(notificationKey: String) {
+        notifications.removeAll { $0.notificationKey == notificationKey }
+        notificationManager.remove(notificationKey: notificationKey)
+    }
+
     // MARK: - Connection Lifecycle
 
     private func handleNewConnection(_ connection: NWConnection) {
