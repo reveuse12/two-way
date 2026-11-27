@@ -58,22 +58,59 @@ public struct DeviceHelloPayload: Codable, Sendable {
     public let osVersion: String
     public let appVersion: String
     public let pairingNonce: String
+    public let authToken: String
 
-    public init(deviceId: String, deviceName: String, osVersion: String, appVersion: String, pairingNonce: String = "") {
+    enum CodingKeys: String, CodingKey {
+        case deviceId, deviceName, osVersion, appVersion, pairingNonce, authToken
+    }
+
+    public init(
+        deviceId: String,
+        deviceName: String,
+        osVersion: String,
+        appVersion: String,
+        pairingNonce: String = "",
+        authToken: String = ""
+    ) {
         self.deviceId = deviceId
         self.deviceName = deviceName
         self.osVersion = osVersion
         self.appVersion = appVersion
         self.pairingNonce = pairingNonce
+        self.authToken = authToken
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceId = try c.decode(String.self, forKey: .deviceId)
+        deviceName = try c.decode(String.self, forKey: .deviceName)
+        osVersion = try c.decode(String.self, forKey: .osVersion)
+        appVersion = try c.decode(String.self, forKey: .appVersion)
+        pairingNonce = try c.decodeIfPresent(String.self, forKey: .pairingNonce) ?? ""
+        authToken = try c.decodeIfPresent(String.self, forKey: .authToken) ?? ""
     }
 }
 
 public struct CapabilitiesPayload: Codable, Sendable {
     public let protocolVersion: UInt32
     public let supportedFeatures: [String]
-    public init(protocolVersion: UInt32 = 1, supportedFeatures: [String]) {
+    public let authToken: String
+
+    enum CodingKeys: String, CodingKey {
+        case protocolVersion, supportedFeatures, authToken
+    }
+
+    public init(protocolVersion: UInt32 = 1, supportedFeatures: [String], authToken: String = "") {
         self.protocolVersion = protocolVersion
         self.supportedFeatures = supportedFeatures
+        self.authToken = authToken
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        protocolVersion = try c.decode(UInt32.self, forKey: .protocolVersion)
+        supportedFeatures = try c.decode([String].self, forKey: .supportedFeatures)
+        authToken = try c.decodeIfPresent(String.self, forKey: .authToken) ?? ""
     }
 }
 

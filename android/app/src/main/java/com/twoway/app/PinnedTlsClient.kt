@@ -59,6 +59,7 @@ object PinnedTlsClientFactory {
             .hostnameVerifier(HostnameVerifier { _, _ -> true })
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
+            .pingInterval(20, TimeUnit.SECONDS)
             .build()
     }
 

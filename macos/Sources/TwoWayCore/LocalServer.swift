@@ -61,13 +61,28 @@ public final class LocalServer: ObservableObject {
     // Outgoing file transfers (Mac -> Android)
     private var outgoingFiles: [String: URL] = [:]
 
+    // Authenticated device tokens (deviceId -> 256-bit hex token)
+    private static let trustedTokensKey = "com.twoway.trustedDeviceTokens"
+    private let persistTrustedTokens: Bool
+    public var requirePairingAuth: Bool = true
+    private var trustedDeviceTokens: [String: String] = [:]
+
     private let queue = DispatchQueue(label: "com.twoway.localserver")
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
-    public init(iconCache: IconCache = IconCache(), notificationManager: MacNotificationManager? = nil) {
+    public init(
+        iconCache: IconCache = IconCache(),
+        notificationManager: MacNotificationManager? = nil,
+        persistTrustedTokens: Bool = true
+    ) {
         self.iconCache = iconCache
         self.notificationManager = notificationManager ?? MacNotificationManager()
+        self.persistTrustedTokens = persistTrustedTokens
+        if persistTrustedTokens,
+           let saved = UserDefaults.standard.dictionary(forKey: Self.trustedTokensKey) as? [String: String] {
+            self.trustedDeviceTokens = saved
+        }
         self.notificationManager.onActionTriggered = { [weak self] action in
             self?.sendNotificationAction(action)
         }
@@ -304,6 +319,10 @@ public final class LocalServer: ObservableObject {
     }
 
     public func disconnectPhone(deviceId: String) {
+        trustedDeviceTokens.removeValue(forKey: deviceId)
+        if persistTrustedTokens {
+            UserDefaults.standard.set(trustedDeviceTokens, forKey: Self.trustedTokensKey)
+        }
         guard let conn = deviceConnections[deviceId] else { return }
         sendEnvelope(.unpair(UnpairPayload(reason: "Disconnected by Mac")), on: conn)
         conn.cancel()
@@ -422,6 +441,10 @@ public final class LocalServer: ObservableObject {
         // Phase 1 Bulk Lane control frames
         if text.hasPrefix("BULK_INIT:") {
             let transferId = String(text.dropFirst("BULK_INIT:".count))
+            guard incomingOffers[transferId] != nil else {
+                sendText("BULK_ERROR:Unknown transferId", on: connection)
+                return
+            }
             let connId = ObjectIdentifier(connection)
             // Detach from control count since this is a dedicated bulk socket
             controlConnections.removeValue(forKey: connId)
@@ -442,6 +465,10 @@ public final class LocalServer: ObservableObject {
 
         if text.hasPrefix("BULK_PULL:") {
             let transferId = String(text.dropFirst("BULK_PULL:".count))
+            guard outgoingFiles[transferId] != nil else {
+                sendText("BULK_ERROR:Unknown transferId", on: connection)
+                return
+            }
             let connId = ObjectIdentifier(connection)
             controlConnections.removeValue(forKey: connId)
             if let primary = primaryControlConnection, ObjectIdentifier(primary) == connId {
@@ -476,13 +503,29 @@ public final class LocalServer: ObservableObject {
             sendEnvelope(.pong(PongPayload(sentAt: ping.sentAt)), on: connection)
 
         case .hello(let hello):
-            if let session = activePairingSession, !hello.pairingNonce.isEmpty {
-                guard session.isNonceValid(hello.pairingNonce) else {
+            var issuedToken = ""
+            if !hello.pairingNonce.isEmpty {
+                guard let session = activePairingSession, session.isNonceValid(hello.pairingNonce) else {
                     sendEnvelope(.error(ErrorPayload(code: 401, message: "Invalid or expired pairing nonce")), on: connection)
                     appendLog("Pairing nonce rejected for \(hello.deviceName)")
                     return
                 }
                 activePairingSession = nil
+                let tokenBytes = (0..<32).map { _ in UInt8.random(in: 0...255) }
+                issuedToken = tokenBytes.map { String(format: "%02x", $0) }.joined()
+                trustedDeviceTokens[hello.deviceId] = issuedToken
+                if persistTrustedTokens {
+                    UserDefaults.standard.set(trustedDeviceTokens, forKey: Self.trustedTokensKey)
+                }
+            } else if requirePairingAuth {
+                guard let expected = trustedDeviceTokens[hello.deviceId],
+                      !expected.isEmpty,
+                      hello.authToken == expected else {
+                    sendEnvelope(.error(ErrorPayload(code: 401, message: "Authentication required: please re-pair with QR code")), on: connection)
+                    appendLog("Unauthenticated reconnect rejected for \(hello.deviceName)")
+                    return
+                }
+                issuedToken = expected
             }
             let connId = ObjectIdentifier(connection)
             if connectedPhones[hello.deviceId] == nil && connectedPhones.count >= maxConnectedPhones {
@@ -500,7 +543,10 @@ public final class LocalServer: ObservableObject {
             if selectedDeviceId == nil || selectedDeviceId == hello.deviceId {
                 selectPhone(hello.deviceId)
             }
-            sendEnvelope(.capabilities(CapabilitiesPayload(supportedFeatures: ["notifications", "quick_reply", "file_drop", "clipboard"])), on: connection)
+            sendEnvelope(.capabilities(CapabilitiesPayload(
+                supportedFeatures: ["notifications", "quick_reply", "file_drop", "clipboard"],
+                authToken: issuedToken
+            )), on: connection)
             appendLog("DeviceHello accepted: \(hello.deviceName) (\(hello.osVersion))")
 
         case .notification(let event):
@@ -600,6 +646,12 @@ public final class LocalServer: ObservableObject {
 
         case .unpair(let unpair):
             appendLog("Peer unpaired: \(unpair.reason)")
+            if let devId = connectionToDeviceId[ObjectIdentifier(connection)] {
+                trustedDeviceTokens.removeValue(forKey: devId)
+                if persistTrustedTokens {
+                    UserDefaults.standard.set(trustedDeviceTokens, forKey: Self.trustedTokensKey)
+                }
+            }
             pairedDeviceName = ""
             connection.cancel()
 

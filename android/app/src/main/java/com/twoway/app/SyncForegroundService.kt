@@ -6,10 +6,28 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.IBinder
 
 class SyncForegroundService : Service() {
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                ConnectionHub.activeClient?.reconnectIfNeeded()
+            }
+        }
+        runCatching {
+            cm?.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val channelId = "twoway_sync"
         val manager = getSystemService(NotificationManager::class.java)
@@ -22,7 +40,7 @@ class SyncForegroundService : Service() {
 
         val notification = Notification.Builder(this, channelId)
             .setContentTitle("TwoWay")
-            .setContentText("Phase 0 remoteMessaging service active")
+            .setContentText("Connected & syncing with MacBook")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setOngoing(true)
             .build()
@@ -36,8 +54,29 @@ class SyncForegroundService : Service() {
         } else {
             startForeground(1001, notification)
         }
+
+        if (ConnectionHub.activeClient == null) {
+            PairedMacStore.load(applicationContext)?.let { saved ->
+                val client = DualLaneClient(applicationContext, saved) { msg ->
+                    SpikeState.onServiceStatus?.invoke(msg)
+                }
+                ConnectionHub.activeClient = client
+                client.connect()
+            }
+        } else {
+            ConnectionHub.activeClient?.reconnectIfNeeded()
+        }
+
         SpikeState.onServiceStatus?.invoke("ForegroundService started (remoteMessaging)")
         return START_STICKY
+    }
+
+    override fun onDestroy() {
+        networkCallback?.let { cb ->
+            runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+        }
+        networkCallback = null
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

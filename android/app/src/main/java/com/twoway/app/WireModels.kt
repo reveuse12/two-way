@@ -52,7 +52,8 @@ object WireCodec {
         deviceName: String,
         osVersion: String,
         appVersion: String,
-        pairingNonce: String
+        pairingNonce: String,
+        authToken: String = ""
     ): String {
         val obj = JSONObject().apply {
             put("deviceId", deviceId)
@@ -60,6 +61,9 @@ object WireCodec {
             put("osVersion", osVersion)
             put("appVersion", appVersion)
             put("pairingNonce", pairingNonce)
+            if (authToken.isNotEmpty()) {
+                put("authToken", authToken)
+            }
         }
         return encodeEnvelope(sequenceId, "hello", obj)
     }

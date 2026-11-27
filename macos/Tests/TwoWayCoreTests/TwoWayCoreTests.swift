@@ -625,7 +625,7 @@ struct TwoWaySpikeRunner {
         let store = IdentityStore(tag: "com.twoway.test.runner")
         let identity = try store.loadOrCreateIdentity()
 
-        let server = await MainActor.run { LocalServer() }
+        let server = await MainActor.run { LocalServer(persistTrustedTokens: false) }
         await MainActor.run { server.maxConnectedPhones = 1 } // Free tier: max 1 phone
         try await MainActor.run {
             try server.start(identity: identity.identity, advertiseBonjour: false, preferredPort: nil)
@@ -640,21 +640,49 @@ struct TwoWaySpikeRunner {
         let decoder = JSONDecoder()
         let wsMeta = NWProtocolWebSocket.Metadata(opcode: .text)
 
-        // Phone A connects and pairs
+        // Unauthenticated empty-nonce hello must be rejected with 401
+        let rogue = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
+        let rogueHello = WireEnvelope(sequenceId: 1, payload: .hello(DeviceHelloPayload(deviceId: "pRogue", deviceName: "Rogue", osVersion: "15", appVersion: "1.0")))
+        let rogueReply = try await sendAndReceiveText(String(data: encoder.encode(rogueHello), encoding: .utf8)!, on: rogue, metadata: wsMeta)
+        let rogueEnv = try decoder.decode(WireEnvelope.self, from: Data(rogueReply.utf8))
+        rogue.cancel()
+        guard case .error(let authErr) = rogueEnv.payload, authErr.code == 401 else {
+            assert(false, "Expected 401 for unauthenticated empty-nonce hello")
+            return
+        }
+
+        // Phone A pairs with valid nonce -> receives authToken
+        await MainActor.run {
+            server.activePairingSession = PairingSession(ip: "127.0.0.1", port: port, fingerprint: identity.sha256Fingerprint, nonce: "nonce-A")
+        }
+        let phoneAInitial = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
+        let helloA = WireEnvelope(sequenceId: 1, payload: .hello(DeviceHelloPayload(deviceId: "pA", deviceName: "Pixel 9", osVersion: "15", appVersion: "1.0", pairingNonce: "nonce-A")))
+        let capAStr = try await sendAndReceiveText(String(data: encoder.encode(helloA), encoding: .utf8)!, on: phoneAInitial, metadata: wsMeta)
+        let capAEnv = try decoder.decode(WireEnvelope.self, from: Data(capAStr.utf8))
+        phoneAInitial.cancel()
+        guard case .capabilities(let capA) = capAEnv.payload, !capA.authToken.isEmpty else {
+            assert(false, "Phone A must pair cleanly and receive authToken")
+            return
+        }
+
+        // Phone A reconnects using stored authToken (empty nonce)
         let phoneA = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
         defer { phoneA.cancel() }
-        let helloA = WireEnvelope(sequenceId: 1, payload: .hello(DeviceHelloPayload(deviceId: "pA", deviceName: "Pixel 9", osVersion: "15", appVersion: "1.0")))
-        let capAStr = try await sendAndReceiveText(String(data: encoder.encode(helloA), encoding: .utf8)!, on: phoneA, metadata: wsMeta)
-        let capAEnv = try decoder.decode(WireEnvelope.self, from: Data(capAStr.utf8))
-        guard case .capabilities = capAEnv.payload else {
-            assert(false, "Phone A must pair cleanly")
+        let reconnectA = WireEnvelope(sequenceId: 1, payload: .hello(DeviceHelloPayload(deviceId: "pA", deviceName: "Pixel 9", osVersion: "15", appVersion: "1.0", authToken: capA.authToken)))
+        let capAReconnStr = try await sendAndReceiveText(String(data: encoder.encode(reconnectA), encoding: .utf8)!, on: phoneA, metadata: wsMeta)
+        let capAReconnEnv = try decoder.decode(WireEnvelope.self, from: Data(capAReconnStr.utf8))
+        guard case .capabilities = capAReconnEnv.payload else {
+            assert(false, "Phone A must reconnect cleanly with issued authToken")
             return
         }
 
         // Phone B rejected on Free tier (maxConnectedPhones = 1) with 403
+        await MainActor.run {
+            server.activePairingSession = PairingSession(ip: "127.0.0.1", port: port, fingerprint: identity.sha256Fingerprint, nonce: "nonce-B1")
+        }
         let phoneB1 = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
-        let helloB = WireEnvelope(sequenceId: 1, payload: .hello(DeviceHelloPayload(deviceId: "pB", deviceName: "Galaxy S25", osVersion: "15", appVersion: "1.0")))
-        let errBStr = try await sendAndReceiveText(String(data: encoder.encode(helloB), encoding: .utf8)!, on: phoneB1, metadata: wsMeta)
+        let helloB1 = WireEnvelope(sequenceId: 1, payload: .hello(DeviceHelloPayload(deviceId: "pB", deviceName: "Galaxy S25", osVersion: "15", appVersion: "1.0", pairingNonce: "nonce-B1")))
+        let errBStr = try await sendAndReceiveText(String(data: encoder.encode(helloB1), encoding: .utf8)!, on: phoneB1, metadata: wsMeta)
         let errBEnv = try decoder.decode(WireEnvelope.self, from: Data(errBStr.utf8))
         phoneB1.cancel()
         guard case .error(let limitErr) = errBEnv.payload, limitErr.code == 403 else {
@@ -663,10 +691,14 @@ struct TwoWaySpikeRunner {
         }
 
         // Pro tier allows 2nd phone
-        await MainActor.run { server.maxConnectedPhones = 2 }
+        await MainActor.run {
+            server.maxConnectedPhones = 2
+            server.activePairingSession = PairingSession(ip: "127.0.0.1", port: port, fingerprint: identity.sha256Fingerprint, nonce: "nonce-B2")
+        }
         let phoneB = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
         defer { phoneB.cancel() }
-        let capBStr = try await sendAndReceiveText(String(data: encoder.encode(helloB), encoding: .utf8)!, on: phoneB, metadata: wsMeta)
+        let helloB2 = WireEnvelope(sequenceId: 1, payload: .hello(DeviceHelloPayload(deviceId: "pB", deviceName: "Galaxy S25", osVersion: "15", appVersion: "1.0", pairingNonce: "nonce-B2")))
+        let capBStr = try await sendAndReceiveText(String(data: encoder.encode(helloB2), encoding: .utf8)!, on: phoneB, metadata: wsMeta)
         let capBEnv = try decoder.decode(WireEnvelope.self, from: Data(capBStr.utf8))
         guard case .capabilities = capBEnv.payload else {
             assert(false, "Phone B must pair on Pro tier (max 2)")

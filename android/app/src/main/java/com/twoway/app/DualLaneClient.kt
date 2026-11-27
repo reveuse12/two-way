@@ -13,12 +13,21 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
-import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 object ConnectionHub {
+    @Volatile
     var activeClient: DualLaneClient? = null
 }
 
@@ -29,26 +38,54 @@ class DualLaneClient(
 ) {
     private val okHttp: OkHttpClient = PinnedTlsClientFactory.createClient(params.certSha256)
     private val outboundSeq = AtomicLong(0)
-    private var controlSocket: WebSocket? = null
+    @Volatile private var controlSocket: WebSocket? = null
+    @Volatile private var isReady = false
+    @Volatile private var isClosedByUser = false
+    @Volatile private var authRejected = false
+    private val isConnecting = AtomicBoolean(false)
+    private val reconnectAttempt = AtomicInteger(0)
+    private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 
+    private val pendingEnvelopes = ConcurrentLinkedQueue<(Long) -> String>()
     private val pendingOutgoing = ConcurrentHashMap<String, Pair<FileOfferPayload, ByteArray>>()
     private val pendingIncoming = ConcurrentHashMap<String, FileOfferPayload>()
 
+    private fun resolvedDeviceId(): String {
+        val ctx = context ?: return "android-test"
+        return PairedMacStore.getOrCreateDeviceId(ctx)
+    }
+
+    private fun resolvedAppVersion(): String {
+        val ctx = context ?: return "1.0.0"
+        return runCatching {
+            ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "1.0.0"
+        }.getOrDefault("1.0.0")
+    }
+
     fun connect() {
+        if (isClosedByUser || authRejected) return
+        if (!isConnecting.compareAndSet(false, true)) return
+
+        isReady = false
         val request = Request.Builder()
             .url("wss://${params.ip}:${params.port}/ws/control")
             .build()
 
         controlSocket = okHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                isConnecting.set(false)
+                reconnectAttempt.set(0)
                 onLog("Control Lane connected (${response.handshake?.tlsVersion})")
+                val storedToken = context?.let { PairedMacStore.loadAuthToken(it) }.orEmpty()
+                val useNonce = params.nonce
                 val hello = WireCodec.deviceHello(
                     sequenceId = outboundSeq.incrementAndGet(),
-                    deviceId = Build.MODEL ?: "android",
+                    deviceId = resolvedDeviceId(),
                     deviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
                     osVersion = Build.VERSION.RELEASE ?: "14",
-                    appVersion = "0.2.0-phase1",
-                    pairingNonce = params.nonce
+                    appVersion = resolvedAppVersion(),
+                    pairingNonce = useNonce,
+                    authToken = if (useNonce.isEmpty()) storedToken else ""
                 )
                 webSocket.send(hello)
             }
@@ -58,45 +95,87 @@ class DualLaneClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                isConnecting.set(false)
+                isReady = false
+                if (controlSocket === webSocket) controlSocket = null
                 onLog("Control Lane failure: ${t.message}")
+                scheduleReconnect()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                isConnecting.set(false)
+                isReady = false
+                if (controlSocket === webSocket) controlSocket = null
                 onLog("Control Lane closed: $code $reason")
+                if (code != 1000) {
+                    scheduleReconnect()
+                }
             }
         })
     }
 
+    fun reconnectIfNeeded() {
+        if (isClosedByUser || authRejected) return
+        if (controlSocket == null && !isConnecting.get()) {
+            connect()
+        }
+    }
+
+    private fun scheduleReconnect() {
+        if (isClosedByUser || authRejected) return
+        val attempt = reconnectAttempt.getAndIncrement()
+        val delaySec = minOf(30L, 2L shl minOf(attempt, 4))
+        scheduler.schedule({
+            if (!isClosedByUser && !authRejected && controlSocket == null) {
+                connect()
+            }
+        }, delaySec, TimeUnit.SECONDS)
+    }
+
+    private fun sendOrQueue(buildEnvelope: (Long) -> String): Boolean {
+        val ws = controlSocket
+        if (ws != null && isReady) {
+            return ws.send(buildEnvelope(outboundSeq.incrementAndGet()))
+        }
+        while (pendingEnvelopes.size >= 50) {
+            pendingEnvelopes.poll()
+        }
+        pendingEnvelopes.offer(buildEnvelope)
+        reconnectIfNeeded()
+        return false
+    }
+
+    private fun flushPendingEnvelopes(ws: WebSocket) {
+        while (true) {
+            val builder = pendingEnvelopes.poll() ?: break
+            ws.send(builder(outboundSeq.incrementAndGet()))
+        }
+    }
+
     fun sendNotification(event: NotificationEventPayload) {
-        val ws = controlSocket ?: return
-        ws.send(WireCodec.notificationEvent(outboundSeq.incrementAndGet(), event))
-        onLog("Sent notification: ${event.appName} - ${event.title}")
+        val sent = sendOrQueue { seq -> WireCodec.notificationEvent(seq, event) }
+        onLog(if (sent) "Sent notification: ${event.appName} - ${event.title}" else "Queued notification: ${event.appName} - ${event.title}")
     }
 
     fun sendNotificationRemoved(notificationKey: String) {
-        val ws = controlSocket ?: return
-        ws.send(WireCodec.notificationRemoved(outboundSeq.incrementAndGet(), notificationKey))
+        sendOrQueue { seq -> WireCodec.notificationRemoved(seq, notificationKey) }
     }
 
     fun sendClipboardText(text: String, hash: Long = ClipboardEchoSuppressor.fnv1a64(text)) {
-        val ws = controlSocket ?: return
-        ws.send(WireCodec.clipboard(outboundSeq.incrementAndGet(), text = text, contentHash = hash))
-        onLog("Sent clipboard to Mac (${text.length} chars)")
+        val sent = sendOrQueue { seq -> WireCodec.clipboard(seq, text = text, contentHash = hash) }
+        if (sent) onLog("Sent clipboard to Mac (${text.length} chars)")
     }
 
     fun sendMediaState(title: String, artist: String, isPlaying: Boolean, positionMs: Long = 0L) {
-        val ws = controlSocket ?: return
-        ws.send(WireCodec.mediaState(outboundSeq.incrementAndGet(), title, artist, isPlaying, positionMs))
+        sendOrQueue { seq -> WireCodec.mediaState(seq, title, artist, isPlaying, positionMs) }
     }
 
     fun sendBatteryStatus(levelPercent: Int, isCharging: Boolean, networkType: String) {
-        val ws = controlSocket ?: return
-        ws.send(WireCodec.batteryStatus(outboundSeq.incrementAndGet(), levelPercent, isCharging, networkType))
+        sendOrQueue { seq -> WireCodec.batteryStatus(seq, levelPercent, isCharging, networkType) }
     }
 
     fun sendCallEvent(callId: String, state: String, callerName: String, callerNumber: String = "") {
-        val ws = controlSocket ?: return
-        ws.send(WireCodec.callEvent(outboundSeq.incrementAndGet(), callId, state, callerName, callerNumber))
+        sendOrQueue { seq -> WireCodec.callEvent(seq, callId, state, callerName, callerNumber) }
     }
 
     fun sendFile(fileName: String, mimeType: String, bytes: ByteArray) {
@@ -117,8 +196,11 @@ class DualLaneClient(
     }
 
     fun close() {
+        isClosedByUser = true
+        isReady = false
         controlSocket?.close(1000, "Closing")
         controlSocket = null
+        scheduler.shutdownNow()
     }
 
     private fun handleControlText(ws: WebSocket, text: String) {
@@ -129,8 +211,14 @@ class DualLaneClient(
 
         when (type) {
             "capabilities" -> {
+                isReady = true
+                val issuedToken = obj.optString("authToken")
+                if (issuedToken.isNotEmpty()) {
+                    context?.let { PairedMacStore.saveAuthToken(it, issuedToken) }
+                }
                 onLog("Paired! Capabilities: ${obj.optJSONArray("supportedFeatures")}")
                 SpikeState.onServiceStatus?.invoke("PAIRED")
+                flushPendingEnvelopes(ws)
             }
             "clipboard" -> {
                 val clipText = obj.optString("text")
@@ -193,7 +281,11 @@ class DualLaneClient(
                 downloadOverBulkLane(offer)
             }
             "error" -> {
-                onLog("Mac Error ${obj.optInt("code")}: ${obj.optString("message")}")
+                val code = obj.optInt("code")
+                if (code == 401) {
+                    authRejected = true
+                }
+                onLog("Mac Error $code: ${obj.optString("message")}")
             }
         }
     }
@@ -234,33 +326,45 @@ class DualLaneClient(
             .url("wss://${params.ip}:${params.port}/ws/bulk?transfer_id=${offer.transferId}")
             .build()
 
-        val buffer = ByteArrayOutputStream()
+        val tempFile = File.createTempFile("twoway_dl_", ".part", context?.cacheDir)
+        val tempOut = FileOutputStream(tempFile)
+        val digest = MessageDigest.getInstance("SHA-256")
+
         okHttp.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 webSocket.send("BULK_PULL:${offer.transferId}")
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
-                buffer.write(bytes.toByteArray())
+                val arr = bytes.toByteArray()
+                tempOut.write(arr)
+                digest.update(arr)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (text == "BULK_DONE:${offer.transferId}") {
-                    val data = buffer.toByteArray()
-                    val actualSha = sha256Hex(data)
+                    runCatching { tempOut.close() }
+                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                     if (actualSha.equals(offer.sha256Hash, ignoreCase = true)) {
-                        saveToDownloads(offer, data)
+                        saveFileToDownloads(offer, tempFile)
                         onLog("Downloaded & verified: ${offer.fileName}")
                     } else {
                         onLog("Download SHA-256 mismatch for ${offer.fileName}")
                     }
+                    tempFile.delete()
                     webSocket.close(1000, "Done")
                 }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                runCatching { tempOut.close() }
+                tempFile.delete()
+                onLog("Download failed for ${offer.fileName}: ${t.message}")
             }
         })
     }
 
-    private fun saveToDownloads(offer: FileOfferPayload, data: ByteArray) {
+    private fun saveFileToDownloads(offer: FileOfferPayload, sourceFile: File) {
         val ctx = context ?: return
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, offer.fileName)
@@ -268,7 +372,11 @@ class DualLaneClient(
             put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/TwoWay")
         }
         val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
-        ctx.contentResolver.openOutputStream(uri)?.use { it.write(data) }
+        ctx.contentResolver.openOutputStream(uri)?.use { out ->
+            sourceFile.inputStream().use { input ->
+                input.copyTo(out, bufferSize = 64 * 1024)
+            }
+        }
     }
 
     companion object {
