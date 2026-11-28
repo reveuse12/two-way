@@ -7,6 +7,30 @@ object NotificationFilterStore {
     private const val PREFS = "twoway_notif_filter"
     private const val KEY_MUTED = "muted_packages"
     private const val KEY_SEEN = "seen_apps_json"
+    private const val KEY_MOD_NOTIF = "mod_notifications"
+    private const val KEY_MOD_CLIP = "mod_clipboard"
+    private const val KEY_MOD_MEDIA = "mod_media_battery"
+
+    fun isNotificationsEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_MOD_NOTIF, true)
+
+    fun setNotificationsEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_MOD_NOTIF, enabled).apply()
+    }
+
+    fun isClipboardEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_MOD_CLIP, true)
+
+    fun setClipboardEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_MOD_CLIP, enabled).apply()
+    }
+
+    fun isMediaBatteryEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_MOD_MEDIA, true)
+
+    fun setMediaBatteryEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_MOD_MEDIA, enabled).apply()
+    }
 
     fun isMuted(context: Context, packageName: String): Boolean {
         val muted = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

@@ -42,6 +42,7 @@ class NotificationBridgeService : NotificationListenerService() {
         if ((notif.flags and Notification.FLAG_ONGOING_EVENT) != 0 &&
             notif.category != Notification.CATEGORY_CALL
         ) return
+        if (!NotificationFilterStore.isNotificationsEnabled(applicationContext)) return
         val extras = notif.extras ?: Bundle()
 
         val title = (extras.getCharSequence(Notification.EXTRA_TITLE)

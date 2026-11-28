@@ -20,6 +20,7 @@ class SyncForegroundService : Service() {
         val cm = getSystemService(ConnectivityManager::class.java)
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                macDiscovery?.restart()
                 ConnectionHub.activeClient?.reconnectIfNeeded()
             }
         }
@@ -28,7 +29,11 @@ class SyncForegroundService : Service() {
             networkCallback = callback
         }
 
-        if (PairedMacStore.load(applicationContext) != null) {
+        ensureDiscoveryStarted()
+    }
+
+    private fun ensureDiscoveryStarted() {
+        if (PairedMacStore.load(applicationContext) != null && macDiscovery == null) {
             val discovery = MacDiscovery(applicationContext) { ip, port ->
                 ConnectionHub.activeClient?.updateEndpoint(ip, port)
             }
@@ -63,6 +68,8 @@ class SyncForegroundService : Service() {
         } else {
             startForeground(1001, notification)
         }
+
+        ensureDiscoveryStarted()
 
         if (ConnectionHub.activeClient == null) {
             PairedMacStore.load(applicationContext)?.let { saved ->

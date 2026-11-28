@@ -16,8 +16,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -60,6 +62,7 @@ private val TwoWayLightColors = lightColorScheme(
 class MainActivity : ComponentActivity() {
     private val logsState = mutableStateListOf<String>()
     private var mediaAndBatteryObserver: MediaAndBatteryObserver? = null
+    private var macDiscovery: MacDiscovery? = null
     private var hasNotifAccessState by mutableStateOf(false)
     private var hasPostNotifState by mutableStateOf(false)
     private var isPairedState by mutableStateOf(false)
@@ -130,9 +133,10 @@ class MainActivity : ComponentActivity() {
                     hasPostNotifications = hasPostNotifState,
                     onScanQr = { startQrScanner() },
                     onReconnect = {
+                        macDiscovery?.restart() ?: ensureDiscovery()
                         PairedMacStore.load(this)?.let { saved ->
                             connectWithParams(saved, saveOnConnect = false)
-                        }
+                        } ?: addLog("No previously paired Mac found — scan QR code first")
                     },
                     onRequestPostNotifications = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -163,6 +167,8 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onDisconnect = {
+                        macDiscovery?.stop()
+                        macDiscovery = null
                         PairedMacStore.clear(this)
                         ConnectionHub.activeClient?.close()
                         ConnectionHub.activeClient = null
@@ -173,6 +179,19 @@ class MainActivity : ComponentActivity() {
                     }
                 )
             }
+        }
+    }
+
+    private fun ensureDiscovery() {
+        if (PairedMacStore.load(this) == null) return
+        if (macDiscovery == null) {
+            val discovery = MacDiscovery(applicationContext) { ip, port ->
+                runOnUiThread {
+                    ConnectionHub.activeClient?.updateEndpoint(ip, port)
+                }
+            }
+            discovery.start()
+            macDiscovery = discovery
         }
     }
 
@@ -224,6 +243,8 @@ class MainActivity : ComponentActivity() {
         }
         ConnectionHub.activeClient = client
         client.connect()
+        ensureDiscovery()
+        runCatching { startForegroundService(Intent(this, SyncForegroundService::class.java)) }
     }
 
     private fun refreshPermissionStates() {
@@ -258,8 +279,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        macDiscovery?.stop()
+        macDiscovery = null
         mediaAndBatteryObserver?.stop()
-        ConnectionHub.activeClient?.close()
         super.onDestroy()
     }
 }
@@ -285,6 +307,7 @@ fun TwoWayLandingPage(
 ) {
     var showPasteUri by remember { mutableStateOf(false) }
     var pairUri by remember { mutableStateOf("") }
+    var selectedTab by remember { mutableStateOf(0) } // 0 = Home, 1 = Activity
     var setupExpanded by remember(hasNotificationAccess, hasPostNotifications) {
         mutableStateOf(!hasNotificationAccess || !hasPostNotifications)
     }
@@ -316,6 +339,11 @@ fun TwoWayLandingPage(
                     )
                 }
 
+                val pillLabel = when {
+                    isPaired -> "Connected"
+                    pairedHost.isNotEmpty() -> "Searching..."
+                    else -> "Not Paired"
+                }
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = if (isPaired) Color(0xFFECFDF5) else Color(0xFFF1F5F9),
@@ -330,10 +358,16 @@ fun TwoWayLandingPage(
                             modifier = Modifier
                                 .size(8.dp)
                                 .clip(CircleShape)
-                                .background(if (isPaired) Color(0xFF10B981) else Color(0xFF94A3B8))
+                                .background(
+                                    when {
+                                        isPaired -> Color(0xFF10B981)
+                                        pairedHost.isNotEmpty() -> Color(0xFFF59E0B)
+                                        else -> Color(0xFF94A3B8)
+                                    }
+                                )
                         )
                         Text(
-                            if (isPaired) "Connected" else "Not Paired",
+                            pillLabel,
                             style = MaterialTheme.typography.labelMedium,
                             color = if (isPaired) Color(0xFF065F46) else Color(0xFF475569)
                         )
@@ -341,6 +375,70 @@ fun TwoWayLandingPage(
                 }
             }
 
+            // Clean 2-Tab Bar (Home / Activity)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFFF1F5F9))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                listOf("Home", "Activity (${logs.size})").forEachIndexed { idx, title ->
+                    val active = selectedTab == idx
+                    Surface(
+                        onClick = { selectedTab = idx },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(9.dp),
+                        color = if (active) Color(0xFFFFFFFF) else Color.Transparent,
+                        shadowElevation = if (active) 1.dp else 0.dp
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                title,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (active) Color(0xFF0F172A) else Color(0xFF64748B)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (selectedTab == 1) {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFFF8FAFC))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (logs.isEmpty()) {
+                        item {
+                            Text(
+                                "No activity yet. Pair with your Mac to mirror notifications and files.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    items(logs) { line ->
+                        Text(line, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                return@Column
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
             // Permissions Setup Card (auto-collapses once Notification & Alerts are granted)
             OutlinedCard(
                 modifier = Modifier.fillMaxWidth(),
@@ -483,26 +581,48 @@ fun TwoWayLandingPage(
                 }
             }
 
-            // Per-App Notification Filter
+            // Sync Modules Card
             val ctx = LocalContext.current
+            var notifEnabled by remember { mutableStateOf(NotificationFilterStore.isNotificationsEnabled(ctx)) }
+            var clipEnabled by remember { mutableStateOf(NotificationFilterStore.isClipboardEnabled(ctx)) }
+            var mediaEnabled by remember { mutableStateOf(NotificationFilterStore.isMediaBatteryEnabled(ctx)) }
             var showFilter by remember { mutableStateOf(false) }
             var seenApps by remember(showFilter) { mutableStateOf(NotificationFilterStore.getSeenApps(ctx)) }
+
             OutlinedCard(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
                 colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFFF8FAFC)),
                 border = BorderStroke(1.dp, Color(0xFFE2E8F0))
             ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "Sync Modules",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    ModuleToggleRow("Notification Mirroring", notifEnabled) {
+                        notifEnabled = it
+                        NotificationFilterStore.setNotificationsEnabled(ctx, it)
+                    }
+                    ModuleToggleRow("Clipboard Sync", clipEnabled) {
+                        clipEnabled = it
+                        NotificationFilterStore.setClipboardEnabled(ctx, it)
+                    }
+                    ModuleToggleRow("Media & Battery Status", mediaEnabled) {
+                        mediaEnabled = it
+                        NotificationFilterStore.setMediaBatteryEnabled(ctx, it)
+                    }
+                    HorizontalDivider(color = Color(0xFFE2E8F0), modifier = Modifier.padding(vertical = 4.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            "Notification Filter (${seenApps.size} apps)",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
+                            "App Filter (${seenApps.size} apps)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
                         )
                         TextButton(
                             onClick = {
@@ -543,31 +663,20 @@ fun TwoWayLandingPage(
                     }
                 }
             }
-
-            // Activity Feed
-            Text("Activity", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFFF8FAFC))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                if (logs.isEmpty()) {
-                    item {
-                        Text(
-                            "No activity yet. Pair with your Mac to mirror notifications and files.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                items(logs) { line ->
-                    Text(line, style = MaterialTheme.typography.bodySmall)
-                }
             }
         }
+    }
+}
+
+@Composable
+private fun ModuleToggleRow(title: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(title, style = MaterialTheme.typography.bodyMedium)
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 

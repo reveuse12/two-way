@@ -187,15 +187,18 @@ class DualLaneClient(
     }
 
     fun sendClipboardText(text: String, hash: Long = ClipboardEchoSuppressor.fnv1a64(text)) {
+        if (context != null && !NotificationFilterStore.isClipboardEnabled(context)) return
         val sent = sendOrQueue { seq -> WireCodec.clipboard(seq, text = text, contentHash = hash) }
         if (sent) onLog("Sent clipboard to Mac (${text.length} chars)")
     }
 
     fun sendMediaState(title: String, artist: String, isPlaying: Boolean, positionMs: Long = 0L) {
+        if (context != null && !NotificationFilterStore.isMediaBatteryEnabled(context)) return
         sendOrQueue { seq -> WireCodec.mediaState(seq, title, artist, isPlaying, positionMs) }
     }
 
     fun sendBatteryStatus(levelPercent: Int, isCharging: Boolean, networkType: String) {
+        if (context != null && !NotificationFilterStore.isMediaBatteryEnabled(context)) return
         sendOrQueue { seq -> WireCodec.batteryStatus(seq, levelPercent, isCharging, networkType) }
     }
 
@@ -300,7 +303,8 @@ class DualLaneClient(
         when (type) {
             "capabilities" -> {
                 isReady = true
-                context?.let { PairedMacStore.save(it, params.copy(nonce = "")) }
+                params = params.copy(nonce = "")
+                context?.let { PairedMacStore.save(it, params) }
                 val issuedToken = obj.optString("authToken")
                 if (issuedToken.isNotEmpty()) {
                     context?.let { PairedMacStore.saveAuthToken(it, issuedToken) }
