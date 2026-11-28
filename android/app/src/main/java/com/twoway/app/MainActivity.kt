@@ -88,22 +88,28 @@ class MainActivity : ComponentActivity() {
         val observer = MediaAndBatteryObserver(applicationContext)
         mediaAndBatteryObserver = observer
 
-        SpikeState.onClipboardCaptured = { text, latency ->
-            addLog("Sent clipboard (${latency}ms): \"$text\"")
+        SpikeState.onClipboardCaptured = { text, _ ->
+            addLog("Clipboard sent to Mac (${text.length} chars)")
         }
         SpikeState.onServiceStatus = { status ->
-            when {
-                status == "PAIRED" -> {
-                    isPairedState = true
-                    observer.start()
+            runOnUiThread {
+                when {
+                    status == "PAIRED" -> {
+                        isPairedState = true
+                        observer.start()
+                    }
+                    status == "DISCONNECTED" -> {
+                        isPairedState = false
+                    }
+                    status.startsWith("PAIRED_HOST:") -> {
+                        pairedMacNameState = status.removePrefix("PAIRED_HOST:")
+                    }
+                    status.startsWith("ENDPOINT:") -> {
+                        pairedHostState = status.removePrefix("ENDPOINT:")
+                    }
+                    status == "NotificationListener connected" -> {}
+                    else -> addLog(status)
                 }
-                status == "DISCONNECTED" -> {
-                    isPairedState = false
-                }
-                status.startsWith("PAIRED_HOST:") -> {
-                    pairedMacNameState = status.removePrefix("PAIRED_HOST:")
-                }
-                else -> addLog(status)
             }
         }
         SpikeState.onMediaCommand = { cmd -> observer.executeCommand(cmd) }
@@ -176,6 +182,9 @@ class MainActivity : ComponentActivity() {
                         pairedHostState = ""
                         pairedMacNameState = ""
                         addLog("Forgot paired MacBook")
+                    },
+                    onClearHistory = {
+                        logsState.clear()
                     }
                 )
             }
@@ -236,7 +245,6 @@ class MainActivity : ComponentActivity() {
             PairedMacStore.save(this, params)
         }
         pairedHostState = "${params.ip}:${params.port}"
-        addLog("Connecting to $pairedHostState...")
         ConnectionHub.activeClient?.close()
         val client = DualLaneClient(applicationContext, params) { msg ->
             runOnUiThread { addLog(msg) }
@@ -303,7 +311,8 @@ fun TwoWayLandingPage(
     onTestTrampoline: () -> Unit,
     onPickAndSendFile: () -> Unit,
     onConnectMac: (String) -> Unit,
-    onDisconnect: () -> Unit
+    onDisconnect: () -> Unit,
+    onClearHistory: () -> Unit
 ) {
     var showPasteUri by remember { mutableStateOf(false) }
     var pairUri by remember { mutableStateOf("") }
@@ -384,7 +393,7 @@ fun TwoWayLandingPage(
                     .padding(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                listOf("Home", "Activity (${logs.size})").forEachIndexed { idx, title ->
+                listOf("Home", "History (${logs.size})").forEachIndexed { idx, title ->
                     val active = selectedTab == idx
                     Surface(
                         onClick = { selectedTab = idx },
@@ -409,25 +418,48 @@ fun TwoWayLandingPage(
             }
 
             if (selectedTab == 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Sync History", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    if (logs.isNotEmpty()) {
+                        TextButton(onClick = onClearHistory, contentPadding = PaddingValues(0.dp)) {
+                            Text("Clear")
+                        }
+                    }
+                }
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
                         .clip(RoundedCornerShape(12.dp))
                         .background(Color(0xFFF8FAFC))
                         .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (logs.isEmpty()) {
                         item {
                             Text(
-                                "No activity yet. Pair with your Mac to mirror notifications and files.",
+                                "No sync history yet. Notifications, clipboard copies, files, and links you share will appear here.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
                     items(logs) { line ->
-                        Text(line, style = MaterialTheme.typography.bodySmall)
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFFFFFFFF),
+                            border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                        ) {
+                            Text(
+                                line,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
                     }
                 }
                 return@Column

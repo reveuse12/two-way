@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 enum MacTab: String, CaseIterable, Identifiable {
     case devices = "Devices"
     case notifications = "Notifications"
+    case history = "History"
     case settings = "Settings"
     var id: String { rawValue }
 }
@@ -377,6 +378,8 @@ struct LandingView: View {
                 Text("Devices").tag(MacTab.devices)
                 Text(server.notifications.isEmpty ? "Notifications" : "Notifications (\(server.notifications.count))")
                     .tag(MacTab.notifications)
+                Text(server.history.isEmpty ? "History" : "History (\(server.history.count))")
+                    .tag(MacTab.history)
                 Text("Settings").tag(MacTab.settings)
             }
             .pickerStyle(.segmented)
@@ -395,6 +398,8 @@ struct LandingView: View {
                         devicesTabBody
                     case .notifications:
                         notificationsTabBody
+                    case .history:
+                        historyTabBody
                     case .settings:
                         settingsTabBody
                     }
@@ -704,6 +709,69 @@ struct LandingView: View {
     }
 
     @ViewBuilder
+    private var historyTabBody: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Sync History")
+                    .font(.headline)
+                Spacer()
+                if !server.history.isEmpty {
+                    Button("Clear") {
+                        server.clearHistory()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            if server.history.isEmpty {
+                Text("No sync history yet. Notifications, clipboard copies, files, calls, and links will appear here.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 12)
+            } else {
+                ForEach(server.history) { entry in
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: historyIcon(for: entry.category))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.title)
+                                .font(.subheadline.weight(.medium))
+                            if !entry.detail.isEmpty {
+                                Text(entry.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                        Spacer()
+                        Text(entry.timestamp.formatted(date: .omitted, time: .shortened))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .background(.quaternary.opacity(0.28))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+            }
+        }
+    }
+
+    private func historyIcon(for category: String) -> String {
+        switch category {
+        case "device": return "iphone.and.arrow.forward"
+        case "notification": return "bell"
+        case "clipboard": return "doc.on.clipboard"
+        case "file": return "doc"
+        case "link": return "link"
+        case "call": return "phone"
+        default: return "arrow.left.arrow.right"
+        }
+    }
+
+    @ViewBuilder
     private var settingsTabBody: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 10) {
@@ -750,21 +818,6 @@ struct LandingView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(.quaternary.opacity(0.28))
             .clipShape(RoundedRectangle(cornerRadius: 12))
-
-            DisclosureGroup("Diagnostics & Activity Logs (\(server.logs.count))", isExpanded: $vm.showLogs) {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(server.logs, id: \.self) { line in
-                        Text(line)
-                            .font(.system(.caption2, design: .monospaced))
-                            .textSelection(.enabled)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(8)
-                .background(.quaternary.opacity(0.3))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-            }
-            .font(.subheadline.bold())
         }
     }
 }

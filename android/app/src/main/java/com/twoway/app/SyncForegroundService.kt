@@ -83,7 +83,6 @@ class SyncForegroundService : Service() {
             ConnectionHub.activeClient?.reconnectIfNeeded()
         }
 
-        SpikeState.onServiceStatus?.invoke("ForegroundService started (remoteMessaging)")
         return START_STICKY
     }
 

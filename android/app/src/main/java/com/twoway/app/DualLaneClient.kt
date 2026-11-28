@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -81,7 +82,7 @@ class DualLaneClient(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 isConnecting.set(false)
                 reconnectAttempt.set(0)
-                onLog("Control Lane connected (${response.handshake?.tlsVersion})")
+                Log.d("TwoWay", "Control Lane connected (${response.handshake?.tlsVersion})")
                 val storedToken = context?.let { PairedMacStore.loadAuthToken(it) }.orEmpty()
                 val useNonce = params.nonce
                 val hello = WireCodec.deviceHello(
@@ -101,20 +102,28 @@ class DualLaneClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val wasReady = isReady
                 isConnecting.set(false)
                 isReady = false
                 if (controlSocket === webSocket) controlSocket = null
                 SpikeState.onServiceStatus?.invoke("DISCONNECTED")
-                onLog("Control Lane failure: ${t.message}")
+                Log.d("TwoWay", "Control Lane failure: ${t.message}")
+                if (wasReady) {
+                    onLog("Disconnected from MacBook")
+                }
                 scheduleReconnect()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                val wasReady = isReady
                 isConnecting.set(false)
                 isReady = false
                 if (controlSocket === webSocket) controlSocket = null
                 SpikeState.onServiceStatus?.invoke("DISCONNECTED")
-                onLog("Control Lane closed: $code $reason")
+                Log.d("TwoWay", "Control Lane closed: $code $reason")
+                if (wasReady && code != 1000) {
+                    onLog("Disconnected from MacBook")
+                }
                 if (code != 1000) {
                     scheduleReconnect()
                 }
@@ -137,7 +146,7 @@ class DualLaneClient(
         }
         params = params.copy(ip = ip, port = port, nonce = "")
         if (!isReady) {
-            onLog("Discovered paired Mac at $ip:$port via Wi-Fi")
+            Log.d("TwoWay", "Discovered paired Mac at $ip:$port via Wi-Fi")
             if (isConnecting.compareAndSet(true, false)) {
                 controlSocket?.cancel()
                 controlSocket = null
@@ -314,7 +323,8 @@ class DualLaneClient(
                     context?.let { PairedMacStore.saveMacName(it, hostName) }
                     SpikeState.onServiceStatus?.invoke("PAIRED_HOST:$hostName")
                 }
-                onLog("Paired! Capabilities: ${obj.optJSONArray("supportedFeatures")}")
+                SpikeState.onServiceStatus?.invoke("ENDPOINT:${params.ip}:${params.port}")
+                onLog("Connected to ${hostName.ifEmpty { "MacBook" }}")
                 SpikeState.onServiceStatus?.invoke("PAIRED")
                 flushPendingEnvelopes(ws)
             }
@@ -325,21 +335,21 @@ class DualLaneClient(
                     SpikeState.clipboardEchoSuppressor.recordInbound(hash)
                     val cm = context?.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText("TwoWay", clipText))
-                    onLog("Mac clipboard synced (${clipText.length} chars)")
+                    onLog("Clipboard from Mac (${clipText.length} chars)")
                 }
             }
             "media" -> {
                 val cmd = obj.optString("command")
                 if (cmd.isNotEmpty() && cmd != "STATE") {
                     SpikeState.onMediaCommand?.invoke(cmd)
-                    onLog("Executed media command: $cmd")
+                    onLog("Media control: $cmd")
                 }
             }
             "callAction" -> {
                 val callId = obj.optString("callId")
                 val action = obj.optString("action")
                 SpikeState.onCallAction?.invoke(callId, action)
-                onLog("Executed CallAction $action for $callId")
+                onLog("Call action from Mac: $action")
             }
             "iconRequest" -> {
                 val pkg = obj.optString("packageName")
@@ -353,7 +363,7 @@ class DualLaneClient(
                 val notifKey = obj.optString("notificationKey")
                 val actionKey = obj.optString("actionKey")
                 val replyText = obj.optString("replyText")
-                onLog("Inline reply received for $notifKey: \"$replyText\"")
+                onLog("Sent reply from Mac: \"$replyText\"")
                 SpikeState.onExecuteNotificationAction?.invoke(notifKey, actionKey, replyText)
             }
             "fileAck" -> {
@@ -383,8 +393,10 @@ class DualLaneClient(
                 val code = obj.optInt("code")
                 if (code == 401) {
                     authRejected = true
+                    onLog("Pairing expired — scan QR code to reconnect")
+                } else {
+                    Log.d("TwoWay", "Mac Error $code: ${obj.optString("message")}")
                 }
-                onLog("Mac Error $code: ${obj.optString("message")}")
             }
             "openUrl" -> {
                 val url = obj.optString("url")
