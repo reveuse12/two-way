@@ -679,24 +679,35 @@ struct LandingView: View {
                         Text(notif.isSensitive ? "[Sensitive notification: Content protected by Android]" : notif.body)
                             .font(.caption)
                         if let replySpec = notif.actions.first(where: { $0.isQuickReply }) {
-                            HStack {
-                                TextField("Reply...", text: Binding(
-                                    get: { vm.replyDrafts[notif.notificationKey] ?? "" },
-                                    set: { vm.replyDrafts[notif.notificationKey] = $0 }
-                                ))
-                                .textFieldStyle(.roundedBorder)
-                                Button("Send") {
-                                    let text = vm.replyDrafts[notif.notificationKey] ?? ""
-                                    server.sendNotificationAction(
-                                        NotificationActionPayload(
-                                            notificationKey: notif.notificationKey,
-                                            actionKey: replySpec.actionKey,
-                                            replyText: text
-                                        )
+                            let draftBinding = Binding(
+                                get: { vm.replyDrafts[notif.notificationKey] ?? "" },
+                                set: { vm.replyDrafts[notif.notificationKey] = $0 }
+                            )
+                            let trimmedReply = (vm.replyDrafts[notif.notificationKey] ?? "")
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            let submitReply: () -> Void = {
+                                guard !trimmedReply.isEmpty else { return }
+                                let ok = server.sendNotificationAction(
+                                    NotificationActionPayload(
+                                        notificationKey: notif.notificationKey,
+                                        actionKey: replySpec.actionKey,
+                                        replyText: trimmedReply
                                     )
+                                )
+                                if ok {
+                                    vm.errorMessage = nil
                                     vm.replyDrafts[notif.notificationKey] = ""
+                                } else {
+                                    vm.errorMessage = "Phone is not connected — could not send reply."
                                 }
-                                .buttonStyle(.borderedProminent)
+                            }
+                            HStack {
+                                TextField("Reply...", text: draftBinding)
+                                    .textFieldStyle(.roundedBorder)
+                                    .onSubmit(submitReply)
+                                Button("Send", action: submitReply)
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(trimmedReply.isEmpty)
                             }
                         }
                     }

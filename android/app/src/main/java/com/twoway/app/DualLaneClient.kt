@@ -303,7 +303,7 @@ class DualLaneClient(
         scheduler.shutdownNow()
     }
 
-    private fun handleControlText(ws: WebSocket, text: String) {
+    internal fun handleControlText(ws: WebSocket, text: String) {
         val (type, obj) = WireCodec.parsePayloadType(text) ?: run {
             onLog("Control: $text")
             return
@@ -359,12 +359,22 @@ class DualLaneClient(
                     ws.send(WireCodec.iconResponse(outboundSeq.incrementAndGet(), pkg, hash, b64))
                 }
             }
-            "action" -> {
+            "notificationAction", "action" -> {
                 val notifKey = obj.optString("notificationKey")
                 val actionKey = obj.optString("actionKey")
                 val replyText = obj.optString("replyText")
-                onLog("Sent reply from Mac: \"$replyText\"")
-                SpikeState.onExecuteNotificationAction?.invoke(notifKey, actionKey, replyText)
+                if (notifKey.isEmpty() || actionKey.isEmpty()) return
+                val handler = SpikeState.onExecuteNotificationAction
+                if (handler == null) {
+                    Log.w("TwoWay", "Notification listener not connected; dropped $actionKey for $notifKey")
+                    return
+                }
+                val executed = handler.invoke(notifKey, actionKey, replyText)
+                if (executed && replyText.isNotEmpty()) {
+                    onLog("Sent reply from Mac: \"$replyText\"")
+                } else if (!executed) {
+                    Log.w("TwoWay", "Failed or expired notification action $actionKey for $notifKey")
+                }
             }
             "fileAck" -> {
                 val id = obj.optString("transferId")

@@ -234,14 +234,16 @@ public final class LocalServer: ObservableObject {
         return primaryControlConnection
     }
 
-    public func sendNotificationAction(_ action: NotificationActionPayload, to deviceId: String? = nil) {
+    @discardableResult
+    public func sendNotificationAction(_ action: NotificationActionPayload, to deviceId: String? = nil) -> Bool {
         let resolvedDevice = deviceId ?? notificationToDeviceId[action.notificationKey]
-        guard let conn = targetConnection(for: resolvedDevice) else { return }
+        guard let conn = targetConnection(for: resolvedDevice) else { return false }
         sendEnvelope(.notificationAction(action), on: conn)
         if !action.replyText.isEmpty {
             recordHistory("notification", "Replied from Mac", action.replyText)
         }
         appendLog("Sent NotificationAction (\(action.actionKey)) for \(action.notificationKey)")
+        return true
     }
 
     public func sendClipboardText(_ text: String, hash: UInt64? = nil) {

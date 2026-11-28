@@ -269,4 +269,51 @@ class Phase0SpikeTests {
         assertTrue(suppressor.shouldSuppressOutbound(p1.second, nowMs = 5500L))
         assertFalse(suppressor.shouldSuppressOutbound(p1.second, nowMs = 7500L))
     }
+
+    @Test
+    fun notificationActionEnvelopeDispatchesQuickReplyFromMac() {
+        val logs = mutableListOf<String>()
+        val client = DualLaneClient(
+            context = null,
+            params = PairingParams("127.0.0.1", 8899, "a".repeat(64), "nonce"),
+            onLog = { logs.add(it) }
+        )
+        var capturedKey: String? = null
+        var capturedAction: String? = null
+        var capturedReply: String? = null
+        val prevHook = SpikeState.onExecuteNotificationAction
+        try {
+            SpikeState.onExecuteNotificationAction = { notifKey, actionKey, replyText ->
+                capturedKey = notifKey
+                capturedAction = actionKey
+                capturedReply = replyText
+                true
+            }
+            val swiftEncodedJson = WireCodec.encodeEnvelope(
+                sequenceId = 42,
+                payloadKey = "notificationAction",
+                payloadObj = org.json.JSONObject().apply {
+                    put("notificationKey", "0|com.whatsapp|1|tag|1000")
+                    put("actionKey", "act_1")
+                    put("replyText", "On my way!")
+                }
+            )
+            val dummyWs = object : WebSocket {
+                override fun request() = okhttp3.Request.Builder().url("https://127.0.0.1:8899/").build()
+                override fun queueSize() = 0L
+                override fun send(text: String) = true
+                override fun send(bytes: okio.ByteString) = true
+                override fun close(code: Int, reason: String?) = true
+                override fun cancel() {}
+            }
+            client.handleControlText(dummyWs, swiftEncodedJson)
+            assertEquals("0|com.whatsapp|1|tag|1000", capturedKey)
+            assertEquals("act_1", capturedAction)
+            assertEquals("On my way!", capturedReply)
+            assertTrue(logs.contains("Sent reply from Mac: \"On my way!\""))
+        } finally {
+            SpikeState.onExecuteNotificationAction = prevHook
+            client.close()
+        }
+    }
 }

@@ -10,7 +10,7 @@ object SpikeState {
     var onClipboardCaptured: ((text: String, latencyMs: Long) -> Unit)? = null
     var onServiceStatus: ((String) -> Unit)? = null
     var getCachedIconBase64: ((packageName: String, iconHash: String) -> String?)? = null
-    var onExecuteNotificationAction: ((notificationKey: String, actionKey: String, replyText: String) -> Unit)? = null
+    var onExecuteNotificationAction: ((notificationKey: String, actionKey: String, replyText: String) -> Boolean)? = null
     var onMediaCommand: ((command: String) -> Unit)? = null
     var onCallAction: ((callId: String, action: String) -> Unit)? = null
     val clipboardEchoSuppressor = ClipboardEchoSuppressor()

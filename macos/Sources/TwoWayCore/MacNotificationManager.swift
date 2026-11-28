@@ -62,9 +62,50 @@ public final class MacNotificationManager: NSObject, ObservableObject {
     public func present(_ event: NotificationEventPayload, iconURL: URL?) {
         guard hasBundle else { return }
         let center = UNUserNotificationCenter.current()
-
-        // Register category with inline reply / actions prior to delivery
         let categoryId = Self.categoryId(for: event)
+
+        let content = UNMutableNotificationContent()
+        content.title = event.appName.isEmpty ? event.title : event.appName
+        if !event.appName.isEmpty && !event.title.isEmpty {
+            content.subtitle = event.title
+        }
+        content.body = event.isSensitive
+            ? "[Sensitive notification: Content protected by Android]"
+            : (event.body.isEmpty ? event.title : event.body)
+        content.sound = .default
+        content.threadIdentifier = "\(event.sourceDeviceId ?? "android"):\(event.packageName)"
+        content.interruptionLevel = .active
+        content.categoryIdentifier = categoryId
+        content.userInfo = ["notificationKey": event.notificationKey]
+
+        if let iconURL {
+            let tempIcon = FileManager.default.temporaryDirectory
+                .appendingPathComponent("twoway-notif-\(UUID().uuidString).png")
+            if (try? FileManager.default.copyItem(at: iconURL, to: tempIcon)) != nil,
+               let attachment = try? UNNotificationAttachment(
+                   identifier: "app-icon-\(event.iconHash)",
+                   url: tempIcon,
+                   options: nil
+               ) {
+                content.attachments = [attachment]
+            }
+        }
+
+        let request = UNNotificationRequest(
+            identifier: event.notificationKey,
+            content: content,
+            trigger: nil
+        )
+        let scheduleRequest: @Sendable () -> Void = {
+            center.add(request) { error in
+                if let error {
+                    Task { @MainActor [weak self] in
+                        self?.lastDeliveryError = error.localizedDescription
+                    }
+                }
+            }
+        }
+
         if !registeredCategories.contains(categoryId) {
             let unActions = event.actions.map { spec -> UNNotificationAction in
                 if spec.isQuickReply {
@@ -89,48 +130,10 @@ public final class MacNotificationManager: NSObject, ObservableObject {
                 var updated = existing
                 updated.insert(category)
                 center.setNotificationCategories(updated)
+                scheduleRequest()
             }
-        }
-
-        let content = UNMutableNotificationContent()
-        content.title = event.appName.isEmpty ? event.title : event.appName
-        if !event.appName.isEmpty && !event.title.isEmpty {
-            content.subtitle = event.title
-        }
-        content.body = event.isSensitive
-            ? "[Sensitive notification: Content protected by Android]"
-            : (event.body.isEmpty ? event.title : event.body)
-        content.sound = .default
-        content.threadIdentifier = "\(event.sourceDeviceId ?? "android"):\(event.packageName)"
-        content.interruptionLevel = .active
-        content.categoryIdentifier = categoryId
-        content.userInfo = ["notificationKey": event.notificationKey]
-
-        // Copy cached icon to a temp path because UNNotificationAttachment moves the file it receives
-        if let iconURL {
-            let tempIcon = FileManager.default.temporaryDirectory
-                .appendingPathComponent("twoway-notif-\(UUID().uuidString).png")
-            if (try? FileManager.default.copyItem(at: iconURL, to: tempIcon)) != nil,
-               let attachment = try? UNNotificationAttachment(
-                   identifier: "app-icon-\(event.iconHash)",
-                   url: tempIcon,
-                   options: nil
-               ) {
-                content.attachments = [attachment]
-            }
-        }
-
-        let request = UNNotificationRequest(
-            identifier: event.notificationKey,
-            content: content,
-            trigger: nil
-        )
-        center.add(request) { error in
-            if let error {
-                Task { @MainActor [weak self] in
-                    self?.lastDeliveryError = error.localizedDescription
-                }
-            }
+        } else {
+            scheduleRequest()
         }
     }
 
@@ -207,7 +210,13 @@ extension MacNotificationManager: UNUserNotificationCenterDelegate {
             ?? response.notification.request.identifier
         let replyText = (response as? UNTextInputNotificationResponse)?.userText ?? ""
 
-        if actionKey != UNNotificationDefaultActionIdentifier {
+        if actionKey != UNNotificationDefaultActionIdentifier,
+           actionKey != UNNotificationDismissActionIdentifier {
+            if response is UNTextInputNotificationResponse,
+               replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                completionHandler()
+                return
+            }
             let payload = NotificationActionPayload(
                 notificationKey: notifKey,
                 actionKey: actionKey,

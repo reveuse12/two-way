@@ -1,15 +1,18 @@
 package com.twoway.app
 
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.RemoteInput
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
+import android.os.Build
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Base64
+import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 
@@ -19,6 +22,16 @@ class NotificationBridgeService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
+        bindHooks()
+        runCatching {
+            activeNotifications?.forEach { sbn ->
+                activeActions[sbn.key] = sbn.notification?.actions?.toList().orEmpty()
+            }
+        }
+        SpikeState.onServiceStatus?.invoke("NotificationListener connected")
+    }
+
+    private fun bindHooks() {
         SpikeState.getCachedIconBase64 = { _, hash -> cachedIcons[hash] }
         SpikeState.onExecuteNotificationAction = { notifKey, actionKey, replyText ->
             executeAction(notifKey, actionKey, replyText)
@@ -29,12 +42,16 @@ class NotificationBridgeService : NotificationListenerService() {
             val match = actions.firstOrNull {
                 it.title?.toString()?.lowercase()?.contains(targetAction) == true
             }
-            runCatching { match?.actionIntent?.send() }
+            if (match != null) {
+                sendActionIntent(match, null)
+            }
         }
-        SpikeState.onServiceStatus?.invoke("NotificationListener connected")
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (SpikeState.onExecuteNotificationAction == null) {
+            bindHooks()
+        }
         val item = sbn ?: return
         if (item.packageName == packageName) return
         val notif = item.notification ?: return
@@ -111,9 +128,14 @@ class NotificationBridgeService : NotificationListenerService() {
         ConnectionHub.activeClient?.sendNotificationRemoved(key)
     }
 
-    private fun executeAction(notificationKey: String, actionKey: String, replyText: String) {
-        val idx = actionKey.removePrefix("act_").toIntOrNull() ?: return
-        val action = activeActions[notificationKey]?.getOrNull(idx) ?: return
+    private fun executeAction(notificationKey: String, actionKey: String, replyText: String): Boolean {
+        val idx = actionKey.removePrefix("act_").toIntOrNull() ?: return false
+        val actions = activeActions[notificationKey]
+            ?: runCatching {
+                activeNotifications?.firstOrNull { it.key == notificationKey }?.notification?.actions?.toList()
+            }.getOrNull()
+            ?: return false
+        val action = actions.getOrNull(idx) ?: return false
         val remoteInputs = action.remoteInputs
         if (remoteInputs != null && remoteInputs.isNotEmpty() && replyText.isNotEmpty()) {
             val intent = Intent()
@@ -122,10 +144,30 @@ class NotificationBridgeService : NotificationListenerService() {
                 results.putCharSequence(ri.resultKey, replyText)
             }
             RemoteInput.addResultsToIntent(remoteInputs, intent, results)
-            runCatching { action.actionIntent.send(this, 0, intent) }
-        } else {
-            runCatching { action.actionIntent.send() }
+            RemoteInput.setResultsSource(intent, RemoteInput.SOURCE_FREE_FORM_INPUT)
+            return sendActionIntent(action, intent)
         }
+        return sendActionIntent(action, null)
+    }
+
+    private fun sendActionIntent(action: Notification.Action, fillInIntent: Intent?): Boolean {
+        val pi = action.actionIntent ?: return false
+        val options = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && pi.isActivity) {
+            ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
+                .toBundle()
+        } else {
+            null
+        }
+        return runCatching {
+            if (options != null) {
+                pi.send(this, 0, fillInIntent, null, null, null, options)
+            } else {
+                pi.send(this, 0, fillInIntent)
+            }
+        }.onFailure { err ->
+            Log.e("TwoWay", "PendingIntent send failed for notification action", err)
+        }.isSuccess
     }
 
     private fun loadAndCacheAppIcon(pkg: String): String {
