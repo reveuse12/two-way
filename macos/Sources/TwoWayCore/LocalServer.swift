@@ -96,14 +96,9 @@ public final class LocalServer: ObservableObject {
         self.iconCache = iconCache
         self.notificationManager = notificationManager ?? MacNotificationManager()
         self.persistTrustedTokens = persistTrustedTokens
-        if persistTrustedTokens,
-           let saved = UserDefaults.standard.dictionary(forKey: Self.trustedTokensKey) as? [String: String] {
-            self.trustedDeviceTokens = saved
-        }
-        if persistTrustedTokens,
-           let data = UserDefaults.standard.data(forKey: Self.pairedDevicesKey),
-           let decoded = try? JSONDecoder().decode([PairedDeviceRecord].self, from: data) {
-            self.pairedDevices = decoded
+        if persistTrustedTokens {
+            self.trustedDeviceTokens = Self.loadTrustedTokens()
+            self.pairedDevices = Self.loadPairedDevices()
         }
         self.notificationManager.onActionTriggered = { [weak self] action in
             self?.sendNotificationAction(action)
@@ -366,9 +361,7 @@ public final class LocalServer: ObservableObject {
 
     public func forgetPairedDevice(deviceId: String) {
         trustedDeviceTokens.removeValue(forKey: deviceId)
-        if persistTrustedTokens {
-            UserDefaults.standard.set(trustedDeviceTokens, forKey: Self.trustedTokensKey)
-        }
+        saveTrustedTokens()
         if let conn = deviceConnections[deviceId] {
             sendEnvelope(.unpair(UnpairPayload(reason: "Forgotten by Mac")), on: conn)
             conn.cancel()
@@ -389,10 +382,52 @@ public final class LocalServer: ObservableObject {
         savePairedDevices()
     }
 
+    private static func supportFileURL(_ filename: String) -> URL? {
+        guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = base.appendingPathComponent("TwoWay", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent(filename)
+    }
+
+    private static func loadTrustedTokens() -> [String: String] {
+        if let url = supportFileURL("trusted_tokens.json"),
+           let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            return decoded
+        }
+        if let legacy = UserDefaults.standard.dictionary(forKey: Self.trustedTokensKey) as? [String: String] {
+            return legacy
+        }
+        return [:]
+    }
+
+    private func saveTrustedTokens() {
+        guard persistTrustedTokens,
+              let url = Self.supportFileURL("trusted_tokens.json"),
+              let data = try? JSONEncoder().encode(trustedDeviceTokens) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private static func loadPairedDevices() -> [PairedDeviceRecord] {
+        if let url = supportFileURL("paired_devices.json"),
+           let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode([PairedDeviceRecord].self, from: data) {
+            return decoded
+        }
+        if let data = UserDefaults.standard.data(forKey: Self.pairedDevicesKey),
+           let decoded = try? JSONDecoder().decode([PairedDeviceRecord].self, from: data) {
+            return decoded
+        }
+        return []
+    }
+
     private func savePairedDevices() {
         guard persistTrustedTokens,
+              let url = Self.supportFileURL("paired_devices.json"),
               let data = try? JSONEncoder().encode(pairedDevices) else { return }
-        UserDefaults.standard.set(data, forKey: Self.pairedDevicesKey)
+        try? data.write(to: url, options: .atomic)
     }
 
     public func dismissNotification(notificationKey: String) {
@@ -580,9 +615,7 @@ public final class LocalServer: ObservableObject {
                 let tokenBytes = (0..<32).map { _ in UInt8.random(in: 0...255) }
                 issuedToken = tokenBytes.map { String(format: "%02x", $0) }.joined()
                 trustedDeviceTokens[hello.deviceId] = issuedToken
-                if persistTrustedTokens {
-                    UserDefaults.standard.set(trustedDeviceTokens, forKey: Self.trustedTokensKey)
-                }
+                saveTrustedTokens()
             } else if requirePairingAuth {
                 guard let expected = trustedDeviceTokens[hello.deviceId],
                       !expected.isEmpty,
@@ -721,9 +754,7 @@ public final class LocalServer: ObservableObject {
             appendLog("Peer unpaired: \(unpair.reason)")
             if let devId = connectionToDeviceId[ObjectIdentifier(connection)] {
                 trustedDeviceTokens.removeValue(forKey: devId)
-                if persistTrustedTokens {
-                    UserDefaults.standard.set(trustedDeviceTokens, forKey: Self.trustedTokensKey)
-                }
+                saveTrustedTokens()
             }
             pairedDeviceName = ""
             connection.cancel()
