@@ -6,10 +6,10 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -77,9 +77,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private val filePickerLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) sendPickedFile(uri)
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) sendPickedFiles(uris)
+    }
+
+    private val mediaPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) sendPickedFiles(uris)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -160,6 +166,11 @@ class MainActivity : ComponentActivity() {
                     },
                     onTestTrampoline = {
                         startActivity(Intent(this, ClipboardTrampolineActivity::class.java))
+                    },
+                    onPickAndSendPhotos = {
+                        mediaPickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                        )
                     },
                     onPickAndSendFile = {
                         filePickerLauncher.launch(arrayOf("*/*"))
@@ -267,16 +278,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun sendPickedFile(uri: Uri) {
-        var name = "file"
-        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && cursor.moveToFirst()) {
-                name = cursor.getString(idx) ?: "file"
-            }
+    private fun sendPickedFiles(uris: List<Uri>) {
+        val client = ConnectionHub.activeClient ?: PairedMacStore.load(this)?.let { saved ->
+            connectWithParams(saved, saveOnConnect = false)
+            ConnectionHub.activeClient
         }
-        val mime = contentResolver.getType(uri) ?: "application/octet-stream"
-        ConnectionHub.activeClient?.sendFileUri(uri, name, mime)
+        if (client == null) {
+            addLog("Pair with your MacBook first to send files")
+            return
+        }
+        client.sendFileUris(uris)
     }
 
     private fun addLog(line: String) {
@@ -309,6 +320,7 @@ fun TwoWayLandingPage(
     onOpenBatterySettings: () -> Unit,
     onStartService: () -> Unit,
     onTestTrampoline: () -> Unit,
+    onPickAndSendPhotos: () -> Unit,
     onPickAndSendFile: () -> Unit,
     onConnectMac: (String) -> Unit,
     onDisconnect: () -> Unit,
@@ -596,17 +608,26 @@ fun TwoWayLandingPage(
             }
 
             // Quick Actions
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(
-                    onClick = onPickAndSendFile,
-                    modifier = Modifier.weight(1f).height(48.dp),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Send File to Mac")
+            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = onPickAndSendPhotos,
+                        modifier = Modifier.weight(1f).height(48.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Send Photos")
+                    }
+                    OutlinedButton(
+                        onClick = onPickAndSendFile,
+                        modifier = Modifier.weight(1f).height(48.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Send Files")
+                    }
                 }
                 OutlinedButton(
                     onClick = onTestTrampoline,
-                    modifier = Modifier.weight(1f).height(48.dp),
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text("Sync Clipboard")

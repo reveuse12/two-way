@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -51,6 +52,7 @@ class DualLaneClient(
     private val isConnecting = AtomicBoolean(false)
     private val reconnectAttempt = AtomicInteger(0)
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+    private val bulkExecutor = Executors.newFixedThreadPool(2)
 
     private val pendingEnvelopes = ConcurrentLinkedQueue<(Long) -> String>()
     private val pendingOutgoing = ConcurrentHashMap<String, Pair<FileOfferPayload, File>>()
@@ -220,35 +222,65 @@ class DualLaneClient(
         if (sent) onLog("Sent link to Mac: $url")
     }
 
-    fun sendFileUri(uri: Uri, fileName: String, mimeType: String) {
-        val ctx = context ?: return
+    fun sendFileUri(uri: Uri, fileName: String? = null, mimeType: String? = null) {
+        sendFileUris(listOf(uri), overrideName = fileName, overrideMime = mimeType)
+    }
+
+    fun sendFileUris(
+        uris: List<Uri>,
+        overrideName: String? = null,
+        overrideMime: String? = null,
+        onAllStaged: (() -> Unit)? = null
+    ) {
+        val ctx = context ?: run {
+            onAllStaged?.invoke()
+            return
+        }
+        val cleanUris = uris.distinct()
+        if (cleanUris.isEmpty()) {
+            onAllStaged?.invoke()
+            return
+        }
         scheduler.execute {
-            val tempFile = File.createTempFile("twoway_ul_", ".part", ctx.cacheDir)
             try {
-                val digest = MessageDigest.getInstance("SHA-256")
-                var totalBytes = 0L
-                ctx.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(tempFile).use { out ->
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read <= 0) break
-                            out.write(buf, 0, read)
-                            digest.update(buf, 0, read)
-                            totalBytes += read
-                        }
-                    }
-                } ?: run {
-                    tempFile.delete()
-                    onLog("Cannot read selected file: $fileName")
-                    return@execute
+                for (uri in cleanUris) {
+                    val (resolvedName, resolvedMime) = resolveUriMetadata(ctx, uri)
+                    val finalName = overrideName?.takeIf { cleanUris.size == 1 && it.isNotBlank() } ?: resolvedName
+                    val finalMime = overrideMime?.takeIf { cleanUris.size == 1 && it.isNotBlank() } ?: resolvedMime
+                    stageAndOfferUri(ctx, uri, finalName, finalMime)
                 }
-                val sha = digest.digest().joinToString("") { "%02x".format(it) }
-                offerStagedFile(fileName, mimeType, totalBytes, sha, tempFile)
-            } catch (t: Throwable) {
-                tempFile.delete()
-                onLog("Failed to prepare $fileName: ${t.message}")
+            } finally {
+                onAllStaged?.invoke()
             }
+        }
+    }
+
+    private fun stageAndOfferUri(ctx: Context, uri: Uri, fileName: String, mimeType: String) {
+        val tempFile = File.createTempFile("twoway_ul_", ".part", ctx.cacheDir)
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            var totalBytes = 0L
+            ctx.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tempFile).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        out.write(buf, 0, read)
+                        digest.update(buf, 0, read)
+                        totalBytes += read
+                    }
+                }
+            } ?: run {
+                tempFile.delete()
+                onLog("Cannot read selected file: $fileName")
+                return
+            }
+            val sha = digest.digest().joinToString("") { "%02x".format(it) }
+            offerStagedFile(fileName, mimeType, totalBytes, sha, tempFile)
+        } catch (t: Throwable) {
+            tempFile.delete()
+            onLog("Failed to prepare $fileName: ${t.message}")
         }
     }
 
@@ -272,11 +304,6 @@ class DualLaneClient(
         sha256: String,
         tempFile: File
     ) {
-        val ws = controlSocket ?: run {
-            tempFile.delete()
-            onLog("Cannot send file: Control Lane not connected")
-            return
-        }
         val offer = FileOfferPayload(
             fileName = fileName,
             mimeType = mimeType,
@@ -284,8 +311,8 @@ class DualLaneClient(
             sha256Hash = sha256
         )
         pendingOutgoing[offer.transferId] = offer to tempFile
-        ws.send(WireCodec.fileOffer(outboundSeq.incrementAndGet(), offer))
-        onLog("Offered $fileName ($fileSize bytes) id=${offer.transferId}")
+        sendOrQueue { seq -> WireCodec.fileOffer(seq, offer) }
+        Log.d("TwoWay", "Offered $fileName ($fileSize bytes) id=${offer.transferId}")
     }
 
     fun close() {
@@ -301,6 +328,7 @@ class DualLaneClient(
         controlSocket?.close(1000, "Closing")
         controlSocket = null
         scheduler.shutdownNow()
+        bulkExecutor.shutdownNow()
     }
 
     internal fun handleControlText(ws: WebSocket, text: String) {
@@ -478,22 +506,33 @@ class DualLaneClient(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (text == "BULK_READY:${offer.transferId}") {
-                    val buf = ByteArray(64 * 1024)
-                    stagedFile.inputStream().use { input ->
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read <= 0) break
-                            webSocket.send(buf.toByteString(0, read))
+                    bulkExecutor.execute {
+                        runCatching {
+                            val buf = ByteArray(64 * 1024)
+                            stagedFile.inputStream().use { input ->
+                                while (!isClosedByUser) {
+                                    while (webSocket.queueSize() > 2 * 1024 * 1024 && !isClosedByUser) {
+                                        Thread.sleep(15)
+                                    }
+                                    val read = input.read(buf)
+                                    if (read <= 0) break
+                                    if (!webSocket.send(buf.toByteString(0, read))) break
+                                }
+                            }
+                            webSocket.send("BULK_DONE:${offer.transferId}")
+                        }.onFailure { err ->
+                            stagedFile.delete()
+                            onLog("Upload failed for ${offer.fileName}: ${err.message}")
+                            webSocket.close(1011, "Read error")
                         }
                     }
-                    webSocket.send("BULK_DONE:${offer.transferId}")
                 } else if (text == "BULK_VERIFIED:${offer.transferId}") {
                     stagedFile.delete()
-                    onLog("Upload verified on Mac: ${offer.fileName}")
+                    onLog("Sent to Mac: ${offer.fileName}")
                     webSocket.close(1000, "Verified")
                 } else if (text.startsWith("BULK_ERROR:")) {
                     stagedFile.delete()
-                    onLog("Bulk upload error: $text")
+                    onLog("Transfer error for ${offer.fileName}: $text")
                     webSocket.close(1011, "Error")
                 }
             }
@@ -583,5 +622,19 @@ class DualLaneClient(
     companion object {
         fun sha256Hex(bytes: ByteArray): String =
             MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+        fun resolveUriMetadata(context: Context, uri: Uri, fallbackName: String = "file"): Pair<String, String> {
+            var name = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: fallbackName
+            runCatching {
+                context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && cursor.moveToFirst()) {
+                        cursor.getString(idx)?.takeIf { it.isNotBlank() }?.let { name = it }
+                    }
+                }
+            }
+            val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull() ?: "application/octet-stream"
+            return name to mime
+        }
     }
 }
