@@ -1,10 +1,16 @@
 package com.twoway.app
 
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.RingtoneManager
@@ -13,7 +19,10 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.text.format.Formatter
 import android.util.Log
+import android.webkit.MimeTypeMap
+import androidx.core.content.ContextCompat
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -575,8 +584,10 @@ class DualLaneClient(
                     runCatching { tempOut.close() }
                     val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                     if (actualSha.equals(offer.sha256Hash, ignoreCase = true)) {
-                        saveFileToDownloads(offer, tempFile)
-                        onLog("Downloaded & verified: ${offer.fileName}")
+                        val effectiveMime = resolveEffectiveMime(offer.fileName, offer.mimeType)
+                        val savedUri = saveFileToDownloads(offer, tempFile, effectiveMime)
+                        showReceivedFileNotification(offer, savedUri, effectiveMime)
+                        onLog("Received from Mac: ${offer.fileName}")
                     } else {
                         onLog("Download SHA-256 mismatch for ${offer.fileName}")
                     }
@@ -604,19 +615,88 @@ class DualLaneClient(
         })
     }
 
-    private fun saveFileToDownloads(offer: FileOfferPayload, sourceFile: File) {
-        val ctx = context ?: return
+    private fun resolveEffectiveMime(fileName: String, declaredMime: String): String {
+        if (declaredMime.isNotBlank() && declaredMime != "application/octet-stream") {
+            return declaredMime
+        }
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        } else {
+            "application/octet-stream"
+        }
+    }
+
+    private fun saveFileToDownloads(offer: FileOfferPayload, sourceFile: File, mimeType: String): Uri? {
+        val ctx = context ?: return null
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, offer.fileName)
-            put(MediaStore.Downloads.MIME_TYPE, offer.mimeType)
+            put(MediaStore.Downloads.MIME_TYPE, mimeType)
             put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/TwoWay")
         }
-        val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
+        val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
         ctx.contentResolver.openOutputStream(uri)?.use { out ->
             sourceFile.inputStream().use { input ->
                 input.copyTo(out, bufferSize = 64 * 1024)
             }
         }
+        return uri
+    }
+
+    private fun showReceivedFileNotification(offer: FileOfferPayload, savedUri: Uri?, mimeType: String) {
+        val ctx = context ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val manager = ctx.getSystemService(NotificationManager::class.java) ?: return
+        val channelId = "twoway_files"
+        if (manager.getNotificationChannel(channelId) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    channelId,
+                    "Received Files",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                )
+            )
+        }
+
+        val viewIntent = if (savedUri != null) {
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(savedUri, mimeType)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            null
+        }
+        val tapIntent = if (viewIntent != null && viewIntent.resolveActivity(ctx.packageManager) != null) {
+            viewIntent
+        } else {
+            ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)
+        }
+        val notifId = 2000 + ((offer.transferId.hashCode() and 0x7FFFFFFF) % 100_000)
+        val pendingIntent = tapIntent?.let {
+            PendingIntent.getActivity(
+                ctx,
+                notifId,
+                it,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+
+        val sizeText = Formatter.formatShortFileSize(ctx, offer.fileSize)
+        val notification = Notification.Builder(ctx, channelId)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("Received from Mac")
+            .setContentText("${offer.fileName} ($sizeText) • Downloads/TwoWay")
+            .setAutoCancel(true)
+            .apply {
+                if (pendingIntent != null) setContentIntent(pendingIntent)
+            }
+            .build()
+        manager.notify(notifId, notification)
     }
 
     companion object {

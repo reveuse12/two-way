@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 @preconcurrency import UserNotifications
 
 @MainActor
@@ -175,6 +176,64 @@ public final class MacNotificationManager: NSObject, ObservableObject {
         center.add(request)
     }
 
+    public func presentReceivedFile(at fileURL: URL, fromDeviceName: String? = nil) {
+        guard hasBundle else { return }
+        let center = UNUserNotificationCenter.current()
+        let fileCat = "twoway.file_received"
+
+        let sizeBytes = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let sizeText = ByteCountFormatter.string(fromByteCount: Int64(sizeBytes), countStyle: .file)
+        let folderName = fileURL.deletingLastPathComponent().lastPathComponent
+
+        let content = UNMutableNotificationContent()
+        if let name = fromDeviceName, !name.isEmpty {
+            content.title = "File from \(name)"
+        } else {
+            content.title = "File Received"
+        }
+        content.subtitle = fileURL.lastPathComponent
+        content.body = "Saved to \(folderName) (\(sizeText))"
+        content.sound = .default
+        content.interruptionLevel = .active
+        content.categoryIdentifier = fileCat
+        content.userInfo = ["receivedFilePath": fileURL.path]
+
+        let request = UNNotificationRequest(
+            identifier: "file-\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+        let scheduleRequest: @Sendable () -> Void = {
+            center.add(request) { error in
+                if let error {
+                    Task { @MainActor [weak self] in
+                        self?.lastDeliveryError = error.localizedDescription
+                    }
+                }
+            }
+        }
+
+        if !registeredCategories.contains(fileCat) {
+            let openAction = UNNotificationAction(identifier: "FILE_OPEN", title: "Open", options: [.foreground])
+            let showAction = UNNotificationAction(identifier: "FILE_SHOW", title: "Show in Finder", options: [.foreground])
+            let category = UNNotificationCategory(
+                identifier: fileCat,
+                actions: [openAction, showAction],
+                intentIdentifiers: [],
+                options: [.customDismissAction]
+            )
+            registeredCategories.insert(fileCat)
+            center.getNotificationCategories { existing in
+                var updated = existing
+                updated.insert(category)
+                center.setNotificationCategories(updated)
+                scheduleRequest()
+            }
+        } else {
+            scheduleRequest()
+        }
+    }
+
     public func remove(notificationKey: String) {
         guard hasBundle else { return }
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [notificationKey])
@@ -200,6 +259,21 @@ extension MacNotificationManager: UNUserNotificationCenterDelegate {
                 let callAction: CallActionPayload.Action = actionKey == "CALL_ANSWER" ? .answer : .decline
                 Task { @MainActor [weak self] in
                     self?.onCallActionTriggered?(callId, callAction)
+                }
+            }
+            completionHandler()
+            return
+        }
+
+        if let filePath = userInfo["receivedFilePath"] as? String {
+            let url = URL(fileURLWithPath: filePath)
+            if actionKey == "FILE_OPEN" {
+                Task { @MainActor in
+                    NSWorkspace.shared.open(url)
+                }
+            } else if actionKey == "FILE_SHOW" || actionKey == UNNotificationDefaultActionIdentifier {
+                Task { @MainActor in
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
                 }
             }
             completionHandler()

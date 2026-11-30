@@ -3,6 +3,7 @@ import Network
 @preconcurrency import Security
 import CryptoKit
 import AppKit
+import UniformTypeIdentifiers
 
 public struct PairedDeviceRecord: Codable, Identifiable, Sendable {
     public let id: String
@@ -356,8 +357,10 @@ public final class LocalServer: ObservableObject {
         }
         let data = try Data(contentsOf: url)
         let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
         let offer = FileOfferPayload(
             fileName: url.lastPathComponent,
+            mimeType: mime,
             fileSize: UInt64(data.count),
             sha256Hash: sha
         )
@@ -852,6 +855,8 @@ public final class LocalServer: ObservableObject {
                 appendLog("Applied bulk clipboard image to Mac pasteboard (\(pngData.count) bytes)")
             } else {
                 lastSavedFileURL = savedURL
+                let devName = connectionToDeviceId[ObjectIdentifier(connection)].flatMap { connectedPhones[$0]?.deviceName }
+                notificationManager.presentReceivedFile(at: savedURL, fromDeviceName: devName)
                 recordHistory("file", "Received file", savedURL.lastPathComponent)
                 appendLog("Saved & verified file: \(savedURL.lastPathComponent)")
             }
