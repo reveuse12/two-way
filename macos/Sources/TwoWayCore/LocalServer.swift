@@ -49,6 +49,46 @@ public struct ConnectedPhone: Identifiable, Sendable {
     }
 }
 
+public struct FileTransferProgress: Identifiable, Sendable {
+    public enum Direction: String, Sendable {
+        case sending = "Sending"
+        case receiving = "Receiving"
+    }
+
+    public let id: String
+    public let fileName: String
+    public let direction: Direction
+    public var bytesTransferred: UInt64
+    public let totalBytes: UInt64
+    public var statusText: String
+    public var isFinished: Bool
+
+    public var progress: Double {
+        if totalBytes == 0 {
+            return isFinished ? 1.0 : 0.0
+        }
+        return min(1.0, Double(bytesTransferred) / Double(totalBytes))
+    }
+
+    public init(
+        id: String,
+        fileName: String,
+        direction: Direction,
+        bytesTransferred: UInt64 = 0,
+        totalBytes: UInt64,
+        statusText: String,
+        isFinished: Bool = false
+    ) {
+        self.id = id
+        self.fileName = fileName
+        self.direction = direction
+        self.bytesTransferred = bytesTransferred
+        self.totalBytes = totalBytes
+        self.statusText = statusText
+        self.isFinished = isFinished
+    }
+}
+
 @MainActor
 public final class LocalServer: ObservableObject {
     @Published public private(set) var isListening = false
@@ -59,6 +99,7 @@ public final class LocalServer: ObservableObject {
     @Published public private(set) var lastClipboardReceived: String = ""
     @Published public private(set) var notifications: [NotificationEventPayload] = []
     @Published public private(set) var pendingConfirmations: [PendingIncomingTransfer] = []
+    @Published public private(set) var activeTransfers: [FileTransferProgress] = []
     @Published public private(set) var lastSavedFileURL: URL?
     @Published public private(set) var pairedDeviceName: String = ""
     @Published public private(set) var latestMedia: MediaControlPayload?
@@ -334,6 +375,16 @@ public final class LocalServer: ObservableObject {
         do {
             let writer = try IncomingFileWriter(offer: offer, destinationDir: fileDestinationDir)
             activeWriters[transferId] = writer
+            if !offer.isClipboardImage {
+                upsertTransfer(FileTransferProgress(
+                    id: transferId,
+                    fileName: offer.fileName,
+                    direction: .receiving,
+                    bytesTransferred: 0,
+                    totalBytes: offer.fileSize,
+                    statusText: "Receiving..."
+                ))
+            }
             sendEnvelope(.fileAck(FileAckPayload(transferId: transferId, accepted: true)), on: conn)
             appendLog("Accepted file \(offer.fileName) (\(offer.fileSize) bytes)")
         } catch {
@@ -365,6 +416,14 @@ public final class LocalServer: ObservableObject {
             sha256Hash: sha
         )
         outgoingFiles[offer.transferId] = url
+        upsertTransfer(FileTransferProgress(
+            id: offer.transferId,
+            fileName: offer.fileName,
+            direction: .sending,
+            bytesTransferred: 0,
+            totalBytes: offer.fileSize,
+            statusText: "Waiting for phone..."
+        ))
         sendEnvelope(.fileOffer(offer), on: conn)
         appendLog("Offered file \(offer.fileName) (\(offer.fileSize) bytes) id=\(offer.transferId)")
         return offer
@@ -776,8 +835,15 @@ public final class LocalServer: ObservableObject {
         case .fileAck(let ack):
             if !ack.accepted {
                 outgoingFiles.removeValue(forKey: ack.transferId)
+                updateTransferProgress(
+                    id: ack.transferId,
+                    statusText: ack.rejectReason.isEmpty ? "Rejected" : ack.rejectReason,
+                    isFinished: true
+                )
+                scheduleTransferRemoval(id: ack.transferId)
                 appendLog("Outgoing file \(ack.transferId) rejected: \(ack.rejectReason)")
             } else {
+                updateTransferProgress(id: ack.transferId, statusText: "Connecting...")
                 appendLog("Outgoing file \(ack.transferId) accepted by Android")
             }
 
@@ -837,9 +903,17 @@ public final class LocalServer: ObservableObject {
         }
         do {
             try writer.appendChunk(data)
+            updateTransferProgress(
+                id: transferId,
+                bytesTransferred: UInt64(data.count),
+                incremental: true,
+                statusText: "Receiving..."
+            )
         } catch {
             writer.abort()
             activeWriters.removeValue(forKey: transferId)
+            updateTransferProgress(id: transferId, statusText: "Write failed", isFinished: true)
+            scheduleTransferRemoval(id: transferId)
             appendLog("Bulk write failed: \(error.localizedDescription)")
         }
     }
@@ -855,6 +929,13 @@ public final class LocalServer: ObservableObject {
                 appendLog("Applied bulk clipboard image to Mac pasteboard (\(pngData.count) bytes)")
             } else {
                 lastSavedFileURL = savedURL
+                updateTransferProgress(
+                    id: transferId,
+                    bytesTransferred: writer.offer.fileSize,
+                    statusText: "Saved",
+                    isFinished: true
+                )
+                scheduleTransferRemoval(id: transferId)
                 let devName = connectionToDeviceId[ObjectIdentifier(connection)].flatMap { connectedPhones[$0]?.deviceName }
                 notificationManager.presentReceivedFile(at: savedURL, fromDeviceName: devName)
                 recordHistory("file", "Received file", savedURL.lastPathComponent)
@@ -862,6 +943,8 @@ public final class LocalServer: ObservableObject {
             }
             sendText("BULK_VERIFIED:\(transferId)", on: connection)
         } catch {
+            updateTransferProgress(id: transferId, statusText: "Verification failed", isFinished: true)
+            scheduleTransferRemoval(id: transferId)
             sendText("BULK_ERROR:\(transferId):\(error.localizedDescription)", on: connection)
             appendLog("File verification failed: \(error.localizedDescription)")
         }
@@ -869,24 +952,114 @@ public final class LocalServer: ObservableObject {
 
     private func streamOutgoingFile(transferId: String, on connection: NWConnection) {
         guard let url = outgoingFiles.removeValue(forKey: transferId),
-              let data = try? Data(contentsOf: url) else {
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            updateTransferProgress(id: transferId, statusText: "File not found", isFinished: true)
+            scheduleTransferRemoval(id: transferId)
             sendText("BULK_ERROR:\(transferId):File not found", on: connection)
             return
         }
 
+        let totalSize = UInt64((try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value ?? 0)
+        updateTransferProgress(id: transferId, bytesTransferred: 0, statusText: "Sending...")
+
+        final class StreamState: @unchecked Sendable {
+            let handle: FileHandle
+            var sentBytes: UInt64 = 0
+            var lastReportedBytes: UInt64 = 0
+            init(handle: FileHandle) { self.handle = handle }
+        }
+        let state = StreamState(handle: handle)
         let chunkSize = 64 * 1024
-        var offset = 0
-        while offset < data.count {
-            let end = min(offset + chunkSize, data.count)
-            let chunk = data.subdata(in: offset..<end)
+
+        @Sendable func sendNextChunk() {
+            let chunk: Data
+            do {
+                chunk = try state.handle.read(upToCount: chunkSize) ?? Data()
+            } catch {
+                try? state.handle.close()
+                Task { @MainActor [weak self] in
+                    self?.updateTransferProgress(id: transferId, statusText: "Read failed", isFinished: true)
+                    self?.scheduleTransferRemoval(id: transferId)
+                    self?.sendText("BULK_ERROR:\(transferId):Read error", on: connection)
+                }
+                return
+            }
+
+            if chunk.isEmpty {
+                try? state.handle.close()
+                Task { @MainActor [weak self] in
+                    self?.sendText("BULK_DONE:\(transferId)", on: connection)
+                    self?.updateTransferProgress(id: transferId, bytesTransferred: totalSize, statusText: "Sent", isFinished: true)
+                    self?.scheduleTransferRemoval(id: transferId)
+                    self?.recordHistory("file", "Sent file to phone", url.lastPathComponent)
+                    self?.appendLog("Streamed outgoing file \(url.lastPathComponent) (\(totalSize) bytes)")
+                }
+                return
+            }
+
             let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
             let ctx = NWConnection.ContentContext(identifier: "bulkChunk", metadata: [meta])
-            connection.send(content: chunk, contentContext: ctx, isComplete: true, completion: .idempotent)
-            offset = end
+            let chunkCount = UInt64(chunk.count)
+            connection.send(content: chunk, contentContext: ctx, isComplete: true, completion: .contentProcessed { err in
+                if let err {
+                    try? state.handle.close()
+                    Task { @MainActor [weak self] in
+                        self?.updateTransferProgress(id: transferId, statusText: "Send failed", isFinished: true)
+                        self?.scheduleTransferRemoval(id: transferId)
+                        self?.appendLog("Outgoing transfer failed for \(url.lastPathComponent): \(err.localizedDescription)")
+                    }
+                    return
+                }
+                state.sentBytes += chunkCount
+                if state.sentBytes - state.lastReportedBytes >= 256 * 1024 || state.sentBytes >= totalSize {
+                    state.lastReportedBytes = state.sentBytes
+                    let sentSnapshot = state.sentBytes
+                    Task { @MainActor [weak self] in
+                        self?.updateTransferProgress(id: transferId, bytesTransferred: sentSnapshot, statusText: "Sending...")
+                    }
+                }
+                sendNextChunk()
+            })
         }
-        sendText("BULK_DONE:\(transferId)", on: connection)
-        recordHistory("file", "Sent file to phone", url.lastPathComponent)
-        appendLog("Streamed outgoing file \(url.lastPathComponent) (\(data.count) bytes)")
+
+        queue.async {
+            sendNextChunk()
+        }
+    }
+
+    private func upsertTransfer(_ entry: FileTransferProgress) {
+        activeTransfers.removeAll { $0.id == entry.id }
+        activeTransfers.insert(entry, at: 0)
+    }
+
+    private func updateTransferProgress(
+        id: String,
+        bytesTransferred: UInt64? = nil,
+        incremental: Bool = false,
+        statusText: String? = nil,
+        isFinished: Bool? = nil
+    ) {
+        guard let idx = activeTransfers.firstIndex(where: { $0.id == id }) else { return }
+        if let bytes = bytesTransferred {
+            if incremental {
+                activeTransfers[idx].bytesTransferred += bytes
+            } else {
+                activeTransfers[idx].bytesTransferred = bytes
+            }
+        }
+        if let status = statusText {
+            activeTransfers[idx].statusText = status
+        }
+        if let finished = isFinished {
+            activeTransfers[idx].isFinished = finished
+        }
+    }
+
+    private func scheduleTransferRemoval(id: String, delaySeconds: Double = 3.0) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            self?.activeTransfers.removeAll { $0.id == id && $0.isFinished }
+        }
     }
 
     // MARK: - Outbound Helpers

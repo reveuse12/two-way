@@ -320,6 +320,16 @@ class DualLaneClient(
             sha256Hash = sha256
         )
         pendingOutgoing[offer.transferId] = offer to tempFile
+        emitTransferProgress(
+            FileTransferStatus(
+                transferId = offer.transferId,
+                fileName = fileName,
+                direction = "Sending",
+                bytesTransferred = 0L,
+                totalBytes = fileSize,
+                statusText = "Waiting for Mac..."
+            )
+        )
         sendOrQueue { seq -> WireCodec.fileOffer(seq, offer) }
         Log.d("TwoWay", "Offered $fileName ($fileSize bytes) id=${offer.transferId}")
     }
@@ -419,7 +429,20 @@ class DualLaneClient(
                 val pair = pendingOutgoing.remove(id) ?: return
                 if (!accepted) {
                     pair.second.delete()
-                    onLog("File rejected by Mac: ${obj.optString("rejectReason")}")
+                    val reason = obj.optString("rejectReason")
+                    emitTransferProgress(
+                        FileTransferStatus(
+                            transferId = id,
+                            fileName = pair.first.fileName,
+                            direction = "Sending",
+                            bytesTransferred = 0L,
+                            totalBytes = pair.first.fileSize,
+                            statusText = reason.ifEmpty { "Rejected" },
+                            isDone = true,
+                            isError = true
+                        )
+                    )
+                    onLog("File rejected by Mac: $reason")
                     return
                 }
                 uploadOverBulkLane(pair.first, pair.second)
@@ -433,6 +456,16 @@ class DualLaneClient(
                     sha256Hash = obj.optString("sha256Hash")
                 )
                 pendingIncoming[offer.transferId] = offer
+                emitTransferProgress(
+                    FileTransferStatus(
+                        transferId = offer.transferId,
+                        fileName = offer.fileName,
+                        direction = "Receiving",
+                        bytesTransferred = 0L,
+                        totalBytes = offer.fileSize,
+                        statusText = "Receiving..."
+                    )
+                )
                 ws.send(WireCodec.fileAck(outboundSeq.incrementAndGet(), offer.transferId, accepted = true))
                 downloadOverBulkLane(offer)
             }
@@ -508,6 +541,17 @@ class DualLaneClient(
             .url("wss://${params.ip}:${params.port}/ws/bulk?transfer_id=${offer.transferId}")
             .build()
 
+        emitTransferProgress(
+            FileTransferStatus(
+                transferId = offer.transferId,
+                fileName = offer.fileName,
+                direction = "Sending",
+                bytesTransferred = 0L,
+                totalBytes = offer.fileSize,
+                statusText = "Sending..."
+            )
+        )
+
         okHttp.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 webSocket.send("BULK_INIT:${offer.transferId}")
@@ -518,6 +562,8 @@ class DualLaneClient(
                     bulkExecutor.execute {
                         runCatching {
                             val buf = ByteArray(64 * 1024)
+                            var sentBytes = 0L
+                            var lastUiAt = 0L
                             stagedFile.inputStream().use { input ->
                                 while (!isClosedByUser) {
                                     while (webSocket.queueSize() > 2 * 1024 * 1024 && !isClosedByUser) {
@@ -526,21 +572,81 @@ class DualLaneClient(
                                     val read = input.read(buf)
                                     if (read <= 0) break
                                     if (!webSocket.send(buf.toByteString(0, read))) break
+                                    sentBytes += read
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastUiAt >= 120L || sentBytes >= offer.fileSize) {
+                                        lastUiAt = now
+                                        emitTransferProgress(
+                                            FileTransferStatus(
+                                                transferId = offer.transferId,
+                                                fileName = offer.fileName,
+                                                direction = "Sending",
+                                                bytesTransferred = sentBytes,
+                                                totalBytes = offer.fileSize,
+                                                statusText = "Sending..."
+                                            )
+                                        )
+                                    }
                                 }
                             }
+                            emitTransferProgress(
+                                FileTransferStatus(
+                                    transferId = offer.transferId,
+                                    fileName = offer.fileName,
+                                    direction = "Sending",
+                                    bytesTransferred = offer.fileSize,
+                                    totalBytes = offer.fileSize,
+                                    statusText = "Verifying..."
+                                )
+                            )
                             webSocket.send("BULK_DONE:${offer.transferId}")
                         }.onFailure { err ->
                             stagedFile.delete()
+                            emitTransferProgress(
+                                FileTransferStatus(
+                                    transferId = offer.transferId,
+                                    fileName = offer.fileName,
+                                    direction = "Sending",
+                                    bytesTransferred = 0L,
+                                    totalBytes = offer.fileSize,
+                                    statusText = "Failed",
+                                    isDone = true,
+                                    isError = true
+                                )
+                            )
                             onLog("Upload failed for ${offer.fileName}: ${err.message}")
                             webSocket.close(1011, "Read error")
                         }
                     }
                 } else if (text == "BULK_VERIFIED:${offer.transferId}") {
                     stagedFile.delete()
+                    emitTransferProgress(
+                        FileTransferStatus(
+                            transferId = offer.transferId,
+                            fileName = offer.fileName,
+                            direction = "Sending",
+                            bytesTransferred = offer.fileSize,
+                            totalBytes = offer.fileSize,
+                            statusText = "Sent",
+                            isDone = true
+                        )
+                    )
                     onLog("Sent to Mac: ${offer.fileName}")
                     webSocket.close(1000, "Verified")
                 } else if (text.startsWith("BULK_ERROR:")) {
                     stagedFile.delete()
+                    emitTransferProgress(
+                        FileTransferStatus(
+                            transferId = offer.transferId,
+                            fileName = offer.fileName,
+                            direction = "Sending",
+                            bytesTransferred = 0L,
+                            totalBytes = offer.fileSize,
+                            statusText = "Failed",
+                            isDone = true,
+                            isError = true
+                        )
+                    )
                     onLog("Transfer error for ${offer.fileName}: $text")
                     webSocket.close(1011, "Error")
                 }
@@ -548,6 +654,18 @@ class DualLaneClient(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 stagedFile.delete()
+                emitTransferProgress(
+                    FileTransferStatus(
+                        transferId = offer.transferId,
+                        fileName = offer.fileName,
+                        direction = "Sending",
+                        bytesTransferred = 0L,
+                        totalBytes = offer.fileSize,
+                        statusText = "Failed",
+                        isDone = true,
+                        isError = true
+                    )
+                )
                 onLog("Upload failed for ${offer.fileName}: ${t.message}")
             }
 
@@ -566,6 +684,8 @@ class DualLaneClient(
         val tempOut = FileOutputStream(tempFile)
         val digest = MessageDigest.getInstance("SHA-256")
         var finished = false
+        var receivedBytes = 0L
+        var lastUiAt = 0L
 
         okHttp.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -576,6 +696,21 @@ class DualLaneClient(
                 val arr = bytes.toByteArray()
                 tempOut.write(arr)
                 digest.update(arr)
+                receivedBytes += arr.size
+                val now = System.currentTimeMillis()
+                if (now - lastUiAt >= 120L || receivedBytes >= offer.fileSize) {
+                    lastUiAt = now
+                    emitTransferProgress(
+                        FileTransferStatus(
+                            transferId = offer.transferId,
+                            fileName = offer.fileName,
+                            direction = "Receiving",
+                            bytesTransferred = receivedBytes,
+                            totalBytes = offer.fileSize,
+                            statusText = "Receiving..."
+                        )
+                    )
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -587,8 +722,31 @@ class DualLaneClient(
                         val effectiveMime = resolveEffectiveMime(offer.fileName, offer.mimeType)
                         val savedUri = saveFileToDownloads(offer, tempFile, effectiveMime)
                         showReceivedFileNotification(offer, savedUri, effectiveMime)
+                        emitTransferProgress(
+                            FileTransferStatus(
+                                transferId = offer.transferId,
+                                fileName = offer.fileName,
+                                direction = "Receiving",
+                                bytesTransferred = offer.fileSize,
+                                totalBytes = offer.fileSize,
+                                statusText = "Saved",
+                                isDone = true
+                            )
+                        )
                         onLog("Received from Mac: ${offer.fileName}")
                     } else {
+                        emitTransferProgress(
+                            FileTransferStatus(
+                                transferId = offer.transferId,
+                                fileName = offer.fileName,
+                                direction = "Receiving",
+                                bytesTransferred = receivedBytes,
+                                totalBytes = offer.fileSize,
+                                statusText = "Verification failed",
+                                isDone = true,
+                                isError = true
+                            )
+                        )
                         onLog("Download SHA-256 mismatch for ${offer.fileName}")
                     }
                     tempFile.delete()
@@ -602,6 +760,18 @@ class DualLaneClient(
                     runCatching { tempOut.close() }
                     tempFile.delete()
                 }
+                emitTransferProgress(
+                    FileTransferStatus(
+                        transferId = offer.transferId,
+                        fileName = offer.fileName,
+                        direction = "Receiving",
+                        bytesTransferred = receivedBytes,
+                        totalBytes = offer.fileSize,
+                        statusText = "Failed",
+                        isDone = true,
+                        isError = true
+                    )
+                )
                 onLog("Download failed for ${offer.fileName}: ${t.message}")
             }
 
@@ -643,25 +813,68 @@ class DualLaneClient(
         return uri
     }
 
-    private fun showReceivedFileNotification(offer: FileOfferPayload, savedUri: Uri?, mimeType: String) {
-        val ctx = context ?: return
+    private fun emitTransferProgress(status: FileTransferStatus) {
+        SpikeState.onTransferProgress?.invoke(status)
+        updateTransferNotification(status)
+    }
+
+    private fun notificationManagerIfPermitted(): NotificationManager? {
+        val ctx = context ?: return null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
-            return
+            return null
         }
-        val manager = ctx.getSystemService(NotificationManager::class.java) ?: return
-        val channelId = "twoway_files"
-        if (manager.getNotificationChannel(channelId) == null) {
+        val manager = ctx.getSystemService(NotificationManager::class.java) ?: return null
+        if (manager.getNotificationChannel("twoway_files") == null) {
             manager.createNotificationChannel(
                 NotificationChannel(
-                    channelId,
-                    "Received Files",
+                    "twoway_files",
+                    "File Transfers",
                     NotificationManager.IMPORTANCE_DEFAULT
                 )
             )
         }
+        return manager
+    }
+
+    private fun updateTransferNotification(status: FileTransferStatus) {
+        if (status.direction != "Sending") return
+        val ctx = context ?: return
+        val manager = notificationManagerIfPermitted() ?: return
+        val notifId = 3000 + ((status.transferId.hashCode() and 0x7FFFFFFF) % 100_000)
+        val pct = if (status.totalBytes > 0) {
+            ((status.bytesTransferred * 100L) / status.totalBytes).toInt().coerceIn(0, 100)
+        } else {
+            if (status.isDone) 100 else 0
+        }
+        val totalStr = Formatter.formatShortFileSize(ctx, status.totalBytes)
+        val builder = Notification.Builder(ctx, "twoway_files")
+            .setSmallIcon(
+                if (status.isDone && !status.isError) android.R.drawable.stat_sys_upload_done
+                else android.R.drawable.stat_sys_upload
+            )
+            .setContentTitle(
+                when {
+                    status.isError -> "Send failed"
+                    status.isDone -> "Sent to Mac"
+                    else -> "Sending to Mac ($pct%)"
+                }
+            )
+            .setContentText("${status.fileName} ($totalStr)")
+            .setOnlyAlertOnce(true)
+        if (!status.isDone) {
+            builder.setProgress(100, pct, status.totalBytes <= 0L).setOngoing(true)
+        } else {
+            builder.setProgress(0, 0, false).setOngoing(false).setAutoCancel(true)
+        }
+        manager.notify(notifId, builder.build())
+    }
+
+    private fun showReceivedFileNotification(offer: FileOfferPayload, savedUri: Uri?, mimeType: String) {
+        val ctx = context ?: return
+        val manager = notificationManagerIfPermitted() ?: return
 
         val viewIntent = if (savedUri != null) {
             Intent(Intent.ACTION_VIEW).apply {
@@ -687,7 +900,7 @@ class DualLaneClient(
         }
 
         val sizeText = Formatter.formatShortFileSize(ctx, offer.fileSize)
-        val notification = Notification.Builder(ctx, channelId)
+        val notification = Notification.Builder(ctx, "twoway_files")
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle("Received from Mac")
             .setContentText("${offer.fileName} ($sizeText) • Downloads/TwoWay")

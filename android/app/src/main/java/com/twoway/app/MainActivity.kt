@@ -6,7 +6,10 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.text.format.Formatter
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
@@ -61,6 +64,8 @@ private val TwoWayLightColors = lightColorScheme(
 
 class MainActivity : ComponentActivity() {
     private val logsState = mutableStateListOf<String>()
+    private val transfersState = mutableStateListOf<FileTransferStatus>()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var mediaAndBatteryObserver: MediaAndBatteryObserver? = null
     private var macDiscovery: MacDiscovery? = null
     private var hasNotifAccessState by mutableStateOf(false)
@@ -119,6 +124,21 @@ class MainActivity : ComponentActivity() {
             }
         }
         SpikeState.onMediaCommand = { cmd -> observer.executeCommand(cmd) }
+        SpikeState.onTransferProgress = { status ->
+            runOnUiThread {
+                val idx = transfersState.indexOfFirst { it.transferId == status.transferId }
+                if (idx >= 0) {
+                    transfersState[idx] = status
+                } else {
+                    transfersState.add(0, status)
+                }
+                if (status.isDone) {
+                    mainHandler.postDelayed({
+                        transfersState.removeAll { it.transferId == status.transferId && it.isDone }
+                    }, 3000L)
+                }
+            }
+        }
 
         refreshPermissionStates()
         PairedMacStore.loadRecord(this)?.let { rec ->
@@ -138,6 +158,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = TwoWayLightColors) {
                 TwoWayLandingPage(
                     logs = logsState,
+                    transfers = transfersState,
                     isPaired = isPairedState,
                     pairedHost = pairedHostState,
                     pairedMacName = pairedMacNameState,
@@ -308,6 +329,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun TwoWayLandingPage(
     logs: List<String>,
+    transfers: List<FileTransferStatus>,
     isPaired: Boolean,
     pairedHost: String,
     pairedMacName: String,
@@ -631,6 +653,58 @@ fun TwoWayLandingPage(
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text("Sync Clipboard")
+                }
+            }
+
+            if (transfers.isNotEmpty()) {
+                val transferCtx = LocalContext.current
+                OutlinedCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFFF8FAFC)),
+                    border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "File Transfers (${transfers.size})",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        transfers.forEach { t ->
+                            val frac = if (t.totalBytes > 0) {
+                                (t.bytesTransferred.toFloat() / t.totalBytes.toFloat()).coerceIn(0f, 1f)
+                            } else {
+                                if (t.isDone) 1f else 0f
+                            }
+                            val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                            val sentStr = Formatter.formatShortFileSize(transferCtx, t.bytesTransferred)
+                            val totalStr = Formatter.formatShortFileSize(transferCtx, t.totalBytes)
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "${t.direction}: ${t.fileName}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        if (t.isDone) t.statusText else "$pct% • $sentStr/$totalStr",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (t.isError) Color(0xFFDC2626) else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = { frac },
+                                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

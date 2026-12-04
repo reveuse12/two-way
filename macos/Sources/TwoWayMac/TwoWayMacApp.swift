@@ -99,11 +99,18 @@ final class LandingViewModel: ObservableObject {
     }
 
     func dropFile(_ url: URL, to deviceId: String? = nil) {
-        do {
-            errorMessage = nil
-            try server.offerFile(at: url, to: deviceId)
-        } catch {
-            errorMessage = error.localizedDescription
+        dropFiles([url], to: deviceId)
+    }
+
+    func dropFiles(_ urls: [URL], to deviceId: String? = nil) {
+        errorMessage = nil
+        for url in urls {
+            do {
+                try server.offerFile(at: url, to: deviceId)
+            } catch {
+                errorMessage = error.localizedDescription
+                break
+            }
         }
     }
 
@@ -169,11 +176,29 @@ final class LandingViewModel: ObservableObject {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            dropFile(url, to: deviceId)
+        panel.allowsMultipleSelection = true
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            dropFiles(panel.urls, to: deviceId)
         }
     }
+}
+
+private func handleDroppedFileProviders(
+    _ providers: [NSItemProvider],
+    onFileURL: @escaping @Sendable (URL) -> Void
+) -> Bool {
+    let urlProviders = providers.filter { $0.canLoadObject(ofClass: URL.self) }
+    guard !urlProviders.isEmpty else { return false }
+    for provider in urlProviders {
+        _ = provider.loadObject(ofClass: URL.self) { url, _ in
+            if let url {
+                DispatchQueue.main.async {
+                    onFileURL(url)
+                }
+            }
+        }
+    }
+    return true
 }
 
 private struct MenuBarPopoverView: View {
@@ -224,7 +249,7 @@ private struct MenuBarPopoverView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
 
                 HStack(spacing: 6) {
-                    Button("Send File") { vm.pickAndSendFile() }
+                    Button("Send Files") { vm.pickAndSendFile() }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     Button("Clipboard") { vm.sendCurrentClipboard() }
@@ -239,21 +264,40 @@ private struct MenuBarPopoverView: View {
                 }
 
                 // Mini Drop Zone
-                Text(vm.isMenuDropTargeted ? "Drop file to send!" : "Drag & drop file here to send")
+                Text(vm.isMenuDropTargeted ? "Drop files to send!" : "Drag & drop files here to send")
                     .font(.caption2)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
                     .background(vm.isMenuDropTargeted ? Color.green.opacity(0.15) : Color.secondary.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .onDrop(of: [.fileURL], isTargeted: $vm.isMenuDropTargeted) { providers in
-                        guard let provider = providers.first else { return false }
-                        _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                            if let url {
-                                DispatchQueue.main.async { vm.dropFile(url) }
+                        handleDroppedFileProviders(providers) { url in
+                            Task { @MainActor in vm.dropFile(url) }
+                        }
+                    }
+
+                if !server.activeTransfers.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(server.activeTransfers.prefix(3)) { transfer in
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack {
+                                    Text(transfer.fileName)
+                                        .font(.caption2.bold())
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(transfer.isFinished ? transfer.statusText : "\(Int((transfer.progress * 100).rounded()))%")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                ProgressView(value: transfer.progress)
+                                    .progressViewStyle(.linear)
                             }
                         }
-                        return true
                     }
+                    .padding(8)
+                    .background(.quaternary.opacity(0.3))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
             } else {
                 Text("No phone connected. Keep TwoWay running on Android to auto-connect on the same Wi-Fi.")
                     .font(.caption)
@@ -389,6 +433,10 @@ struct LandingView: View {
                 Text(err)
                     .foregroundStyle(.red)
                     .font(.caption)
+            }
+
+            if !server.activeTransfers.isEmpty {
+                FileTransfersBanner(transfers: server.activeTransfers)
             }
 
             ScrollView {
@@ -884,7 +932,7 @@ private struct ConnectedPhoneCard: View {
             }
 
             HStack(spacing: 8) {
-                Button("Send File...", action: onSendFile)
+                Button("Send Files...", action: onSendFile)
                     .buttonStyle(.borderedProminent)
                 Button("Send Clipboard", action: onSyncClipboard)
                     .buttonStyle(.bordered)
@@ -894,7 +942,7 @@ private struct ConnectedPhoneCard: View {
                     .buttonStyle(.bordered)
             }
 
-            Text(isDropTargeted ? "Drop file to send to \(phone.deviceName)" : "Tip: Drag & drop any file here to send wirelessly")
+            Text(isDropTargeted ? "Drop files to send to \(phone.deviceName)" : "Tip: Drag & drop files here to send wirelessly")
                 .font(.caption2)
                 .foregroundStyle(isDropTargeted ? Color.green : .secondary)
         }
@@ -906,15 +954,57 @@ private struct ConnectedPhoneCard: View {
         )
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-            guard let provider = providers.first else { return false }
-            _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                if let url {
-                    DispatchQueue.main.async {
-                        onDropFile(url)
+            handleDroppedFileProviders(providers) { url in
+                Task { @MainActor in onDropFile(url) }
+            }
+        }
+    }
+}
+
+private struct FileTransfersBanner: View {
+    let transfers: [FileTransferProgress]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("File Transfers")
+                    .font(.caption.bold())
+                Spacer()
+                Text("\(transfers.count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(transfers) { transfer in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Image(systemName: transfer.direction == .sending ? "arrow.up.circle.fill" : "arrow.down.circle.fill")
+                            .foregroundStyle(transfer.isFinished ? Color.green : Color.accentColor)
+                            .font(.caption)
+                        Text(transfer.fileName)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Spacer()
+                        Text(transferSummary(transfer))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
+                    ProgressView(value: transfer.progress)
+                        .progressViewStyle(.linear)
                 }
             }
-            return true
         }
+        .padding(10)
+        .background(.quaternary.opacity(0.35))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func transferSummary(_ transfer: FileTransferProgress) -> String {
+        let sent = ByteCountFormatter.string(fromByteCount: Int64(transfer.bytesTransferred), countStyle: .file)
+        let total = ByteCountFormatter.string(fromByteCount: Int64(transfer.totalBytes), countStyle: .file)
+        let pct = Int((transfer.progress * 100).rounded())
+        if transfer.isFinished {
+            return "\(transfer.statusText) • \(total)"
+        }
+        return "\(transfer.statusText) \(pct)% (\(sent) / \(total))"
     }
 }

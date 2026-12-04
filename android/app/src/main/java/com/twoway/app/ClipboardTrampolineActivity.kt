@@ -6,6 +6,17 @@ import android.content.Context
 import android.os.Bundle
 import android.os.SystemClock
 
+data class FileTransferStatus(
+    val transferId: String,
+    val fileName: String,
+    val direction: String,
+    val bytesTransferred: Long,
+    val totalBytes: Long,
+    val statusText: String = "",
+    val isDone: Boolean = false,
+    val isError: Boolean = false
+)
+
 object SpikeState {
     var onClipboardCaptured: ((text: String, latencyMs: Long) -> Unit)? = null
     var onServiceStatus: ((String) -> Unit)? = null
@@ -13,6 +24,7 @@ object SpikeState {
     var onExecuteNotificationAction: ((notificationKey: String, actionKey: String, replyText: String) -> Boolean)? = null
     var onMediaCommand: ((command: String) -> Unit)? = null
     var onCallAction: ((callId: String, action: String) -> Unit)? = null
+    var onTransferProgress: ((FileTransferStatus) -> Unit)? = null
     val clipboardEchoSuppressor = ClipboardEchoSuppressor()
 }
 
