@@ -14,6 +14,22 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -35,6 +51,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -397,13 +416,13 @@ fun TwoWayLandingPage(
                         selected = selectedTab == idx,
                         onClick = { selectedTab = idx },
                         icon = {
-                            Text(
-                                when (idx) {
-                                    0 -> "⌂"
-                                    1 -> "⚙"
-                                    else -> "◷"
-                                },
-                                style = MaterialTheme.typography.titleMedium
+                            BottomNavVectorIcon(
+                                index = idx,
+                                tint = if (selectedTab == idx) {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
                             )
                         },
                         label = { Text(label, maxLines = 1) }
@@ -449,27 +468,33 @@ fun TwoWayLandingPage(
                     pairedHost.isNotEmpty() -> "Searching..."
                     else -> "Not Paired"
                 }
+                val pillBg by animateColorAsState(
+                    targetValue = if (isPaired) emerald.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant,
+                    animationSpec = tween(280),
+                    label = "pillBg"
+                )
+                val pillBorder by animateColorAsState(
+                    targetValue = if (isPaired) emerald.copy(alpha = 0.4f) else MaterialTheme.colorScheme.outline,
+                    animationSpec = tween(280),
+                    label = "pillBorder"
+                )
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = if (isPaired) emerald.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant,
-                    border = BorderStroke(1.dp, if (isPaired) emerald.copy(alpha = 0.4f) else MaterialTheme.colorScheme.outline)
+                    color = pillBg,
+                    border = BorderStroke(1.dp, pillBorder)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        isPaired -> emerald
-                                        pairedHost.isNotEmpty() -> Color(0xFFF59E0B)
-                                        else -> Color(0xFF94A3B8)
-                                    }
-                                )
+                        PulsingStatusDot(
+                            color = when {
+                                isPaired -> emerald
+                                pairedHost.isNotEmpty() -> Color(0xFFF59E0B)
+                                else -> Color(0xFF94A3B8)
+                            },
+                            isPulsing = isPaired || pairedHost.isNotEmpty()
                         )
                         Text(
                             pillLabel,
@@ -480,7 +505,16 @@ fun TwoWayLandingPage(
                 }
             }
 
-            if (selectedTab == 2) {
+            AnimatedContent(
+                targetState = selectedTab,
+                modifier = Modifier.weight(1f),
+                transitionSpec = {
+                    fadeIn(tween(220)) togetherWith fadeOut(tween(160))
+                },
+                label = "tabTransition"
+            ) { currentTab ->
+            if (currentTab == 2) {
+                Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -525,10 +559,11 @@ fun TwoWayLandingPage(
                         }
                     }
                 }
-                return@Column
+                }
+                return@AnimatedContent
             }
 
-            if (selectedTab == 1) {
+            if (currentTab == 1) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -648,10 +683,10 @@ fun TwoWayLandingPage(
                         }
                     }
                 }
-                return@Column
+                return@AnimatedContent
             }
 
-            // HOME TAB (selectedTab == 0)
+            // HOME TAB (currentTab == 0)
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -684,7 +719,7 @@ fun TwoWayLandingPage(
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Text(
-                                        if (isPaired) "$pairedHost • TLS 1.3" else "$pairedHost • Offline (auto-connects on same Wi-Fi)",
+                                        if (isPaired) "Connected • Same Wi-Fi" else "Looking for your MacBook on Wi-Fi...",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -717,21 +752,27 @@ fun TwoWayLandingPage(
                                 }
                             }
 
-                            if (showPasteUri) {
-                                OutlinedTextField(
-                                    value = pairUri,
-                                    onValueChange = { pairUri = it },
-                                    label = { Text("twoway://pair?...") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(10.dp)
-                                )
-                                Button(
-                                    onClick = { onConnectMac(pairUri) },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Text("Connect")
+                            AnimatedVisibility(
+                                visible = showPasteUri,
+                                enter = fadeIn(tween(200)) + expandVertically(spring(stiffness = Spring.StiffnessMediumLow)),
+                                exit = fadeOut(tween(150)) + shrinkVertically()
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = pairUri,
+                                        onValueChange = { pairUri = it },
+                                        label = { Text("Paste pairing link") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(10.dp)
+                                    )
+                                    Button(
+                                        onClick = { onConnectMac(pairUri) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text("Connect")
+                                    }
                                 }
                             }
                         }
@@ -776,7 +817,11 @@ fun TwoWayLandingPage(
                 }
 
                 // File Transfers Card
-                if (transfers.isNotEmpty()) {
+                AnimatedVisibility(
+                    visible = transfers.isNotEmpty(),
+                    enter = fadeIn(tween(220)) + expandVertically(spring(stiffness = Spring.StiffnessMediumLow)),
+                    exit = fadeOut(tween(180)) + shrinkVertically()
+                ) {
                     val transferCtx = LocalContext.current
                     OutlinedCard(
                         modifier = Modifier.fillMaxWidth(),
@@ -791,12 +836,17 @@ fun TwoWayLandingPage(
                                 fontWeight = FontWeight.SemiBold
                             )
                             transfers.forEach { t ->
-                                val frac = if (t.totalBytes > 0) {
+                                val rawFrac = if (t.totalBytes > 0) {
                                     (t.bytesTransferred.toFloat() / t.totalBytes.toFloat()).coerceIn(0f, 1f)
                                 } else {
                                     if (t.isDone) 1f else 0f
                                 }
-                                val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                                val animatedFrac by animateFloatAsState(
+                                    targetValue = rawFrac,
+                                    animationSpec = spring(stiffness = Spring.StiffnessLow),
+                                    label = "transferFrac"
+                                )
+                                val pct = (rawFrac * 100f).toInt().coerceIn(0, 100)
                                 val sentStr = Formatter.formatShortFileSize(transferCtx, t.bytesTransferred)
                                 val totalStr = Formatter.formatShortFileSize(transferCtx, t.totalBytes)
                                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -827,7 +877,7 @@ fun TwoWayLandingPage(
                                         }
                                     }
                                     LinearProgressIndicator(
-                                        progress = { frac },
+                                        progress = { animatedFrac },
                                         modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
                                     )
                                 }
@@ -835,6 +885,74 @@ fun TwoWayLandingPage(
                         }
                     }
                 }
+            }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PulsingStatusDot(color: Color, isPulsing: Boolean) {
+    val transition = rememberInfiniteTransition(label = "statusPulse")
+    val pulse by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1400),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "pulseVal"
+    )
+    Box(modifier = Modifier.size(14.dp), contentAlignment = Alignment.Center) {
+        if (isPulsing) {
+            Box(
+                modifier = Modifier
+                    .size((8f + 6f * pulse).dp)
+                    .clip(CircleShape)
+                    .background(color.copy(alpha = 0.35f * (1f - pulse)))
+            )
+        }
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(color)
+        )
+    }
+}
+
+@Composable
+private fun BottomNavVectorIcon(index: Int, tint: Color) {
+    Canvas(modifier = Modifier.size(20.dp)) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = w * 0.095f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        when (index) {
+            0 -> {
+                val p = Path().apply {
+                    moveTo(w * 0.16f, h * 0.45f)
+                    lineTo(w * 0.50f, h * 0.16f)
+                    lineTo(w * 0.84f, h * 0.45f)
+                    lineTo(w * 0.84f, h * 0.82f)
+                    lineTo(w * 0.60f, h * 0.82f)
+                    lineTo(w * 0.60f, h * 0.56f)
+                    lineTo(w * 0.40f, h * 0.56f)
+                    lineTo(w * 0.40f, h * 0.82f)
+                    lineTo(w * 0.16f, h * 0.82f)
+                    close()
+                }
+                drawPath(p, color = tint, style = stroke)
+            }
+            1 -> {
+                drawLine(tint, Offset(w * 0.18f, h * 0.34f), Offset(w * 0.82f, h * 0.34f), strokeWidth = w * 0.095f, cap = StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.18f, h * 0.66f), Offset(w * 0.82f, h * 0.66f), strokeWidth = w * 0.095f, cap = StrokeCap.Round)
+                drawCircle(tint, radius = w * 0.11f, center = Offset(w * 0.36f, h * 0.34f))
+                drawCircle(tint, radius = w * 0.11f, center = Offset(w * 0.64f, h * 0.66f))
+            }
+            else -> {
+                drawCircle(tint, radius = w * 0.36f, center = Offset(w * 0.5f, h * 0.5f), style = stroke)
+                drawLine(tint, Offset(w * 0.5f, h * 0.32f), Offset(w * 0.5f, h * 0.52f), strokeWidth = w * 0.095f, cap = StrokeCap.Round)
+                drawLine(tint, Offset(w * 0.5f, h * 0.52f), Offset(w * 0.65f, h * 0.60f), strokeWidth = w * 0.095f, cap = StrokeCap.Round)
             }
         }
     }

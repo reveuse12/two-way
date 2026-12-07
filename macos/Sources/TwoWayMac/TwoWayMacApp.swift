@@ -489,12 +489,13 @@ struct LandingView: View {
                         Text("TwoWay")
                             .font(.headline)
                         HStack(spacing: 5) {
-                            Circle()
-                                .fill(!server.connectedPhones.isEmpty ? Color.green : (server.isListening ? Color.orange : Color.red))
-                                .frame(width: 6, height: 6)
+                            BreathingStatusDot(
+                                color: !server.connectedPhones.isEmpty ? Color.green : (server.isListening ? Color.orange : Color.red),
+                                isPulsing: server.connectedPhones.isEmpty && server.isListening
+                            )
                             Text(!server.connectedPhones.isEmpty
-                                 ? "\(server.connectedPhones.count) Connected"
-                                 : (server.isListening ? "Ready" : "Offline"))
+                                 ? "Connected"
+                                 : (server.isListening ? "Searching..." : "Offline"))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -506,7 +507,9 @@ struct LandingView: View {
                     ForEach(MacTab.allCases) { tab in
                         let isSelected = vm.selectedTab == tab
                         Button {
-                            vm.selectedTab = tab
+                            withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                                vm.selectedTab = tab
+                            }
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: tab.systemImage)
@@ -580,9 +583,11 @@ struct LandingView: View {
                 }
 
                 Button {
-                    vm.showPairingQR.toggle()
-                    if vm.showPairingQR { vm.refreshQR() }
-                    vm.selectedTab = .devices
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+                        vm.showPairingQR.toggle()
+                        if vm.showPairingQR { vm.refreshQR() }
+                        vm.selectedTab = .devices
+                    }
                 } label: {
                     Label(vm.showPairingQR ? "Hide Pair QR" : "Pair Device", systemImage: "qrcode")
                         .font(.caption.weight(.medium))
@@ -610,6 +615,7 @@ struct LandingView: View {
                         transfers: server.activeTransfers,
                         onCancel: { id in server.cancelTransfer(id: id) }
                     )
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
 
                 ScrollView {
@@ -625,10 +631,14 @@ struct LandingView: View {
                             settingsTabBody
                         }
                     }
+                    .animation(.spring(response: 0.36, dampingFraction: 0.84), value: vm.selectedTab)
                 }
             }
             .padding(20)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(.spring(response: 0.36, dampingFraction: 0.84), value: server.activeTransfers.count)
+            .animation(.spring(response: 0.36, dampingFraction: 0.84), value: server.connectedPhones.count)
+            .animation(.spring(response: 0.36, dampingFraction: 0.84), value: vm.showPairingQR)
         }
     }
 
@@ -689,22 +699,70 @@ struct LandingView: View {
             }
 
             if server.connectedPhones.isEmpty && server.pairedDevices.isEmpty {
-                HStack(spacing: 12) {
-                    Image(systemName: "iphone.slash")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
+                VStack(spacing: 14) {
+                    RadarPulseHero(icon: "iphone.gen3", color: server.isListening ? Color.green : Color.secondary)
+                    VStack(spacing: 4) {
+                        Text("Ready for your phone")
+                            .font(.headline)
+                        Text("Open TwoWay on Android and scan the QR code to pair over Wi-Fi.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    if !vm.showPairingQR {
+                        Button("Show Pairing QR") {
+                            withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+                                vm.showPairingQR = true
+                                vm.refreshQR()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+                .padding(.horizontal, 16)
+                .background(.quaternary.opacity(0.25))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            } else if server.connectedPhones.isEmpty {
+                HStack(spacing: 14) {
+                    RadarPulseHero(icon: "wifi", color: Color.orange, size: 42)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("No Android device connected")
-                            .font(.subheadline.weight(.medium))
-                        Text("Scan the QR code below or paste the Pair URI in TwoWay on Android.")
+                        Text("Looking for your phone...")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Make sure both devices are on the same Wi-Fi network.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
                 }
-                .padding(12)
+                .padding(14)
                 .background(.quaternary.opacity(0.25))
-                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                ForEach(server.pairedDevices) { saved in
+                    HStack(spacing: 12) {
+                        Image(systemName: "iphone.gen3")
+                            .font(.title3)
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(saved.deviceName)
+                                .font(.subheadline.weight(.medium))
+                            Text("Android \(saved.osVersion) • Paired • Waiting on Wi-Fi")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Forget", role: .destructive) {
+                            server.forgetPairedDevice(deviceId: saved.id)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                    }
+                    .padding(10)
+                    .background(.quaternary.opacity(0.22))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
             } else {
                 ForEach(Array(server.connectedPhones.values)) { phone in
                     ConnectedPhoneCard(
@@ -1106,28 +1164,22 @@ private struct ConnectedPhoneCard: View {
                     HStack(spacing: 6) {
                         Text(phone.deviceName)
                             .font(.subheadline.bold())
-                        Text("TLS 1.3")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.16))
-                            .foregroundStyle(Color.green)
-                            .clipShape(Capsule())
-                        if isSelected {
-                            Text("Active")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.accentColor.opacity(0.15))
-                                .foregroundStyle(Color.accentColor)
-                                .clipShape(Capsule())
+                        HStack(spacing: 4) {
+                            BreathingStatusDot(color: .green, isPulsing: true)
+                            Text(isSelected ? "Active" : "Connected")
+                                .font(.caption2.weight(.medium))
                         }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.14))
+                        .foregroundStyle(Color.green)
+                        .clipShape(Capsule())
                     }
                     HStack(spacing: 8) {
                         Text("Android \(phone.osVersion)")
                         if let bat = phone.battery {
                             Text("• \(bat.levelPercent)%\(bat.isCharging ? " ⚡" : "")")
-                            Text("• \(bat.networkType.uppercased())")
+                            Text("• \(bat.networkType == "wifi" ? "Wi-Fi" : bat.networkType.uppercased())")
                         }
                     }
                     .font(.caption2)
@@ -1173,6 +1225,53 @@ private struct ConnectedPhoneCard: View {
             handleDroppedFileProviders(providers) { url in
                 Task { @MainActor in onDropFile(url) }
             }
+        }
+    }
+}
+
+private struct BreathingStatusDot: View {
+    let color: Color
+    let isPulsing: Bool
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !isPulsing)) { ctx in
+            let t = ctx.date.timeIntervalSinceReferenceDate
+            let wave = isPulsing ? (0.5 + 0.5 * sin(t * 2.8)) : 0.0
+            ZStack {
+                if isPulsing {
+                    Circle()
+                        .fill(color.opacity(0.35 * (1.0 - wave)))
+                        .frame(width: 6 + 6 * wave, height: 6 + 6 * wave)
+                }
+                Circle()
+                    .fill(color)
+                    .frame(width: 6, height: 6)
+            }
+            .frame(width: 12, height: 12)
+        }
+    }
+}
+
+private struct RadarPulseHero: View {
+    let icon: String
+    let color: Color
+    var size: CGFloat = 54
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { ctx in
+            let phase = ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.2) / 2.2
+            ZStack {
+                Circle()
+                    .stroke(color.opacity(0.35 * (1.0 - phase)), lineWidth: 1.5)
+                    .frame(width: size + size * 0.65 * phase, height: size + size * 0.65 * phase)
+                Circle()
+                    .fill(color.opacity(0.12))
+                    .frame(width: size, height: size)
+                Image(systemName: icon)
+                    .font(.system(size: size * 0.40, weight: .medium))
+                    .foregroundStyle(color)
+            }
+            .frame(width: size * 1.65, height: size * 1.65)
         }
     }
 }
