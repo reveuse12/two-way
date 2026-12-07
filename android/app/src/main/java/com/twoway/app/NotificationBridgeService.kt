@@ -39,6 +39,9 @@ class NotificationBridgeService : NotificationListenerService() {
         SpikeState.onDismissNotification = { notifKey ->
             runCatching { cancelNotification(notifKey) }
         }
+        SpikeState.getActiveNotificationKeys = {
+            runCatching { activeNotifications?.map { it.key }.orEmpty() }.getOrDefault(emptyList())
+        }
         SpikeState.onCallAction = { callId, action ->
             val targetAction = if (action == "ANSWER") "answer" else "decline"
             val actions = activeActions[callId].orEmpty()
@@ -141,7 +144,9 @@ class NotificationBridgeService : NotificationListenerService() {
         val action = actions.getOrNull(idx) ?: return false
         val remoteInputs = action.remoteInputs
         if (remoteInputs != null && remoteInputs.isNotEmpty() && replyText.isNotEmpty()) {
-            val intent = Intent()
+            val intent = Intent().apply {
+                addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+            }
             val results = Bundle()
             for (ri in remoteInputs) {
                 results.putCharSequence(ri.resultKey, replyText)

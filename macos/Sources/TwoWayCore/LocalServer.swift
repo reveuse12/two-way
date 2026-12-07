@@ -168,6 +168,9 @@ public final class LocalServer: ObservableObject {
         self.notificationManager.onNotificationDismissed = { [weak self] key in
             self?.dismissNotification(notificationKey: key)
         }
+        self.notificationManager.onNotificationViewed = { [weak self] key in
+            self?.removeLocalNotification(notificationKey: key)
+        }
         self.notificationManager.onCallActionTriggered = { [weak self] callId, action in
             self?.sendCallAction(callId: callId, action: action)
         }
@@ -557,9 +560,13 @@ public final class LocalServer: ObservableObject {
         appendLog("Refreshed Bonjour service advertisement")
     }
 
-    public func dismissNotification(notificationKey: String) {
+    public func removeLocalNotification(notificationKey: String) {
         notifications.removeAll { $0.notificationKey == notificationKey }
         notificationManager.remove(notificationKey: notificationKey)
+    }
+
+    public func dismissNotification(notificationKey: String) {
+        removeLocalNotification(notificationKey: notificationKey)
         let resolvedDevice = notificationToDeviceId[notificationKey]
         if let conn = targetConnection(for: resolvedDevice) {
             sendEnvelope(.notificationDismissed(NotificationDismissedPayload(notificationKey: notificationKey)), on: conn)

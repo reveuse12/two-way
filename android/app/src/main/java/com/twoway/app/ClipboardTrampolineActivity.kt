@@ -23,6 +23,7 @@ object SpikeState {
     var getCachedIconBase64: ((packageName: String, iconHash: String) -> String?)? = null
     var onExecuteNotificationAction: ((notificationKey: String, actionKey: String, replyText: String) -> Boolean)? = null
     var onDismissNotification: ((notificationKey: String) -> Unit)? = null
+    var getActiveNotificationKeys: (() -> List<String>)? = null
     var onMediaCommand: ((command: String) -> Unit)? = null
     var onCallAction: ((callId: String, action: String) -> Unit)? = null
     var onTransferProgress: ((FileTransferStatus) -> Unit)? = null

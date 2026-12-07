@@ -9,6 +9,7 @@ public final class MacNotificationManager: NSObject, ObservableObject {
 
     public var onActionTriggered: ((NotificationActionPayload) -> Void)?
     public var onNotificationDismissed: ((String) -> Void)?
+    public var onNotificationViewed: ((String) -> Void)?
     public var onCallActionTriggered: ((String, CallActionPayload.Action) -> Void)?
     private var registeredCategories: Set<String> = []
     private let hasBundle = Bundle.main.bundleIdentifier != nil
@@ -289,7 +290,11 @@ extension MacNotificationManager: UNUserNotificationCenterDelegate {
             Task { @MainActor [weak self] in
                 self?.onNotificationDismissed?(notifKey)
             }
-        } else if actionKey != UNNotificationDefaultActionIdentifier {
+        } else if actionKey == UNNotificationDefaultActionIdentifier {
+            Task { @MainActor [weak self] in
+                self?.onNotificationViewed?(notifKey)
+            }
+        } else {
             if response is UNTextInputNotificationResponse,
                replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 completionHandler()
@@ -302,6 +307,9 @@ extension MacNotificationManager: UNUserNotificationCenterDelegate {
             )
             Task { @MainActor [weak self] in
                 self?.onActionTriggered?(payload)
+                if response is UNTextInputNotificationResponse {
+                    self?.onNotificationViewed?(notifKey)
+                }
             }
         }
         completionHandler()

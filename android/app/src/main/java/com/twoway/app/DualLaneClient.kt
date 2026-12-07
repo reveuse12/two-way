@@ -215,7 +215,7 @@ class DualLaneClient(
 
     fun sendNotificationRemoved(notificationKey: String) {
         sendOrQueue(
-            priority = QueuePriority.LOW,
+            priority = QueuePriority.HIGH,
             queueKey = "notif_rm:$notificationKey"
         ) { seq -> WireCodec.notificationRemoved(seq, notificationKey) }
     }
@@ -458,6 +458,9 @@ class DualLaneClient(
                 onLog("Connected to ${hostName.ifEmpty { "MacBook" }}")
                 SpikeState.onServiceStatus?.invoke("PAIRED")
                 flushPendingEnvelopes(ws)
+                SpikeState.getActiveNotificationKeys?.invoke()?.let { activeKeys ->
+                    ws.send(WireCodec.syncDigest(outboundSeq.incrementAndGet(), activeKeys))
+                }
             }
             "clipboard" -> {
                 val clipText = obj.optString("text")
@@ -515,6 +518,9 @@ class DualLaneClient(
                 if (executed && replyText.isNotEmpty()) {
                     onLog("Sent reply from Mac: \"$replyText\"")
                 } else if (!executed) {
+                    if (replyText.isNotEmpty()) {
+                        onLog("Reply failed: notification expired or dismissed on phone")
+                    }
                     Log.w("TwoWay", "Failed or expired notification action $actionKey for $notifKey")
                 }
             }

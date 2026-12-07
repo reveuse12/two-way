@@ -782,6 +782,7 @@ struct LandingView: View {
                                 if ok {
                                     vm.errorMessage = nil
                                     vm.replyDrafts[notif.notificationKey] = ""
+                                    server.removeLocalNotification(notificationKey: notif.notificationKey)
                                 } else {
                                     vm.errorMessage = "Phone is not connected — could not send reply."
                                 }
