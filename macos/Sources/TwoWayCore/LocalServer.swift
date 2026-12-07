@@ -134,6 +134,7 @@ public final class LocalServer: ObservableObject {
 
     // Outgoing file transfers (Mac -> Android)
     private var outgoingFiles: [String: URL] = [:]
+    private var temporaryOutgoingFiles: Set<String> = []
     private var bulkConnections: [String: NWConnection] = [:]
     private var cancelledTransfers: Set<String> = []
     private var advertiseBonjourEnabled: Bool = true
@@ -413,16 +414,38 @@ public final class LocalServer: ObservableObject {
         guard let conn = targetConnection(for: deviceId) else {
             throw NSError(domain: "TwoWay", code: -1, userInfo: [NSLocalizedDescriptionKey: "No connected Android device"])
         }
-        let data = try Data(contentsOf: url)
+        var isDir: ObjCBool = false
+        var sourceURL = url
+        var isTempZip = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("twoway-zip-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            let zipURL = tempDir.appendingPathComponent("\(url.lastPathComponent).zip")
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            proc.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", url.path, zipURL.path]
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else {
+                try? FileManager.default.removeItem(at: tempDir)
+                throw NSError(domain: "TwoWay", code: -2, userInfo: [NSLocalizedDescriptionKey: "Failed to archive folder \(url.lastPathComponent)"])
+            }
+            sourceURL = zipURL
+            isTempZip = true
+        }
+        let data = try Data(contentsOf: sourceURL)
         let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        let mime = UTType(filenameExtension: sourceURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
         let offer = FileOfferPayload(
-            fileName: url.lastPathComponent,
+            fileName: sourceURL.lastPathComponent,
             mimeType: mime,
             fileSize: UInt64(data.count),
             sha256Hash: sha
         )
-        outgoingFiles[offer.transferId] = url
+        outgoingFiles[offer.transferId] = sourceURL
+        if isTempZip {
+            temporaryOutgoingFiles.insert(offer.transferId)
+        }
         upsertTransfer(FileTransferProgress(
             id: offer.transferId,
             fileName: offer.fileName,
@@ -434,6 +457,11 @@ public final class LocalServer: ObservableObject {
         sendEnvelope(.fileOffer(offer), on: conn)
         appendLog("Offered file \(offer.fileName) (\(offer.fileSize) bytes) id=\(offer.transferId)")
         return offer
+    }
+
+    private func cleanupTempOutgoingFile(for transferId: String, url: URL?) {
+        guard temporaryOutgoingFiles.remove(transferId) != nil, let url else { return }
+        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
     }
 
     public func selectPhone(_ deviceId: String) {
@@ -540,7 +568,8 @@ public final class LocalServer: ObservableObject {
 
     public func cancelTransfer(id: String) {
         cancelledTransfers.insert(id)
-        outgoingFiles.removeValue(forKey: id)
+        let removedURL = outgoingFiles.removeValue(forKey: id)
+        cleanupTempOutgoingFile(for: id, url: removedURL)
         incomingOffers.removeValue(forKey: id)
         activeWriters.removeValue(forKey: id)?.abort()
         if let conn = bulkConnections.removeValue(forKey: id) {
@@ -587,17 +616,19 @@ public final class LocalServer: ObservableObject {
         controlConnections.removeValue(forKey: id)
         lastSequenceIds.removeValue(forKey: id)
         if let devId = connectionToDeviceId.removeValue(forKey: id) {
-            deviceConnections.removeValue(forKey: devId)
-            connectedPhones.removeValue(forKey: devId)
-            if selectedDeviceId == devId {
-                selectedDeviceId = connectedPhones.keys.first
-                if let next = selectedDeviceId {
-                    selectPhone(next)
-                } else {
-                    pairedDeviceName = ""
-                    latestBattery = nil
-                    latestMedia = nil
-                    latestCall = nil
+            if deviceConnections[devId].map(ObjectIdentifier.init) == id {
+                deviceConnections.removeValue(forKey: devId)
+                connectedPhones.removeValue(forKey: devId)
+                if selectedDeviceId == devId {
+                    selectedDeviceId = connectedPhones.keys.first
+                    if let next = selectedDeviceId {
+                        selectPhone(next)
+                    } else {
+                        pairedDeviceName = ""
+                        latestBattery = nil
+                        latestMedia = nil
+                        latestCall = nil
+                    }
                 }
             }
         }
@@ -754,6 +785,10 @@ public final class LocalServer: ObservableObject {
                 appendLog("Rejected \(hello.deviceName): max \(maxConnectedPhones) phone(s) reached")
                 return
             }
+            if let previousConn = deviceConnections[hello.deviceId], ObjectIdentifier(previousConn) != connId {
+                connectionToDeviceId.removeValue(forKey: ObjectIdentifier(previousConn))
+                previousConn.cancel()
+            }
             connectionToDeviceId[connId] = hello.deviceId
             deviceConnections[hello.deviceId] = connection
             let phone = connectedPhones[hello.deviceId] ?? ConnectedPhone(id: hello.deviceId, deviceName: hello.deviceName, osVersion: hello.osVersion)
@@ -867,7 +902,8 @@ public final class LocalServer: ObservableObject {
 
         case .fileAck(let ack):
             if !ack.accepted {
-                outgoingFiles.removeValue(forKey: ack.transferId)
+                let removedURL = outgoingFiles.removeValue(forKey: ack.transferId)
+                cleanupTempOutgoingFile(for: ack.transferId, url: removedURL)
                 updateTransferProgress(
                     id: ack.transferId,
                     statusText: ack.rejectReason.isEmpty ? "Rejected" : ack.rejectReason,
@@ -1022,6 +1058,7 @@ public final class LocalServer: ObservableObject {
                 try? state.handle.close()
                 Task { @MainActor [weak self] in
                     self?.bulkConnections.removeValue(forKey: transferId)
+                    self?.cleanupTempOutgoingFile(for: transferId, url: url)
                     if self?.cancelledTransfers.contains(transferId) == true { return }
                     self?.sendText("BULK_DONE:\(transferId)", on: connection)
                     self?.updateTransferProgress(id: transferId, bytesTransferred: totalSize, statusText: "Sent", isFinished: true)

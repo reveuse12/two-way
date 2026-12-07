@@ -11,6 +11,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.RingtoneManager
@@ -30,12 +32,13 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -64,7 +67,7 @@ class DualLaneClient(
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private val bulkExecutor = Executors.newFixedThreadPool(2)
 
-    private val pendingEnvelopes = ConcurrentLinkedQueue<(Long) -> String>()
+    private val offlineQueue = OfflineQueue(maxItems = 50)
     private val pendingOutgoing = ConcurrentHashMap<String, Pair<FileOfferPayload, File>>()
     private val pendingIncoming = ConcurrentHashMap<String, FileOfferPayload>()
     private val activeBulkSockets = ConcurrentHashMap<String, WebSocket>()
@@ -161,10 +164,9 @@ class DualLaneClient(
         params = params.copy(ip = ip, port = port, nonce = "")
         if (!isReady) {
             Log.d("TwoWay", "Discovered paired Mac at $ip:$port via Wi-Fi")
-            if (isConnecting.compareAndSet(true, false)) {
-                controlSocket?.cancel()
-                controlSocket = null
-            }
+            isConnecting.set(false)
+            controlSocket?.cancel()
+            controlSocket = null
             reconnectIfNeeded()
         }
     }
@@ -180,49 +182,106 @@ class DualLaneClient(
         }, delaySec, TimeUnit.SECONDS)
     }
 
-    private fun sendOrQueue(buildEnvelope: (Long) -> String): Boolean {
+    private fun sendOrQueue(
+        priority: QueuePriority = QueuePriority.HIGH,
+        queueKey: String = UUID.randomUUID().toString(),
+        buildEnvelope: (Long) -> String
+    ): Boolean {
         val ws = controlSocket
         if (ws != null && isReady) {
             return ws.send(buildEnvelope(outboundSeq.incrementAndGet()))
         }
-        while (pendingEnvelopes.size >= 50) {
-            pendingEnvelopes.poll()
-        }
-        pendingEnvelopes.offer(buildEnvelope)
+        offlineQueue.enqueue(queueKey, buildEnvelope(0L), priority)
         reconnectIfNeeded()
         return false
     }
 
     private fun flushPendingEnvelopes(ws: WebSocket) {
-        while (true) {
-            val builder = pendingEnvelopes.poll() ?: break
-            ws.send(builder(outboundSeq.incrementAndGet()))
+        for (item in offlineQueue.drainValid()) {
+            val refreshed = runCatching {
+                JSONObject(item.payloadJson).put("sequenceId", outboundSeq.incrementAndGet()).toString()
+            }.getOrDefault(item.payloadJson)
+            ws.send(refreshed)
         }
     }
 
     fun sendNotification(event: NotificationEventPayload) {
-        val sent = sendOrQueue { seq -> WireCodec.notificationEvent(seq, event) }
+        val sent = sendOrQueue(
+            priority = QueuePriority.LOW,
+            queueKey = "notif:${event.notificationKey}"
+        ) { seq -> WireCodec.notificationEvent(seq, event) }
         onLog(if (sent) "Sent notification: ${event.appName} - ${event.title}" else "Queued notification: ${event.appName} - ${event.title}")
     }
 
     fun sendNotificationRemoved(notificationKey: String) {
-        sendOrQueue { seq -> WireCodec.notificationRemoved(seq, notificationKey) }
+        sendOrQueue(
+            priority = QueuePriority.LOW,
+            queueKey = "notif_rm:$notificationKey"
+        ) { seq -> WireCodec.notificationRemoved(seq, notificationKey) }
     }
 
     fun sendClipboardText(text: String, hash: Long = ClipboardEchoSuppressor.fnv1a64(text)) {
         if (context != null && !NotificationFilterStore.isClipboardEnabled(context)) return
-        val sent = sendOrQueue { seq -> WireCodec.clipboard(seq, text = text, contentHash = hash) }
+        val sent = sendOrQueue(priority = QueuePriority.HIGH, queueKey = "clipboard") { seq ->
+            WireCodec.clipboard(seq, text = text, contentHash = hash)
+        }
         if (sent) onLog("Sent clipboard to Mac (${text.length} chars)")
+    }
+
+    fun sendClipboardImageUri(uri: Uri) {
+        val ctx = context ?: return
+        if (!NotificationFilterStore.isClipboardEnabled(ctx)) return
+        scheduler.execute {
+            runCatching {
+                val bmp = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return@execute
+                val out = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.PNG, 95, out)
+                bmp.recycle()
+                val pngBytes = out.toByteArray()
+                val hash = ClipboardEchoSuppressor.fnv1a64(pngBytes)
+                if (SpikeState.clipboardEchoSuppressor.shouldSuppressOutbound(hash)) return@execute
+
+                if (pngBytes.size <= 256 * 1024) {
+                    val b64 = Base64.encodeToString(pngBytes, Base64.NO_WRAP)
+                    val sent = sendOrQueue(priority = QueuePriority.HIGH, queueKey = "clipboard_img") { seq ->
+                        WireCodec.clipboard(seq, text = "", imagePngBase64 = b64, contentHash = hash)
+                    }
+                    if (sent) onLog("Sent clipboard image to Mac")
+                } else {
+                    val tempFile = File.createTempFile("twoway_clip_", ".png", ctx.cacheDir)
+                    FileOutputStream(tempFile).use { it.write(pngBytes) }
+                    val sha = sha256Hex(pngBytes)
+                    val offer = FileOfferPayload(
+                        fileName = "clipboard.png",
+                        mimeType = "image/png",
+                        fileSize = pngBytes.size.toLong(),
+                        sha256Hash = sha,
+                        isClipboardImage = true
+                    )
+                    pendingOutgoing[offer.transferId] = offer to tempFile
+                    sendOrQueue(priority = QueuePriority.HIGH, queueKey = "file:${offer.transferId}") { seq ->
+                        WireCodec.fileOffer(seq, offer)
+                    }
+                    onLog("Sent clipboard image to Mac")
+                }
+            }.onFailure { err ->
+                Log.e("TwoWay", "Failed to send clipboard image", err)
+            }
+        }
     }
 
     fun sendMediaState(title: String, artist: String, isPlaying: Boolean, positionMs: Long = 0L) {
         if (context != null && !NotificationFilterStore.isMediaBatteryEnabled(context)) return
-        sendOrQueue { seq -> WireCodec.mediaState(seq, title, artist, isPlaying, positionMs) }
+        sendOrQueue(priority = QueuePriority.LOW, queueKey = "media") { seq ->
+            WireCodec.mediaState(seq, title, artist, isPlaying, positionMs)
+        }
     }
 
     fun sendBatteryStatus(levelPercent: Int, isCharging: Boolean, networkType: String) {
         if (context != null && !NotificationFilterStore.isMediaBatteryEnabled(context)) return
-        sendOrQueue { seq -> WireCodec.batteryStatus(seq, levelPercent, isCharging, networkType) }
+        sendOrQueue(priority = QueuePriority.LOW, queueKey = "battery") { seq ->
+            WireCodec.batteryStatus(seq, levelPercent, isCharging, networkType)
+        }
     }
 
     fun sendCallEvent(callId: String, state: String, callerName: String, callerNumber: String = "") {

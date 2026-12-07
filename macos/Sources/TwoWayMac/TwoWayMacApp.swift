@@ -179,7 +179,7 @@ final class LandingViewModel: ObservableObject {
     func pickAndSendFile(to deviceId: String? = nil) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         if panel.runModal() == .OK, !panel.urls.isEmpty {
             dropFiles(panel.urls, to: deviceId)

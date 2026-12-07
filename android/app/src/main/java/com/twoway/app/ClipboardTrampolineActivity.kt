@@ -45,15 +45,19 @@ class ClipboardTrampolineActivity : Activity() {
 
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val clip = clipboard.primaryClip
-        val text = if (clip != null && clip.itemCount > 0) {
-            clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
-        } else {
-            ""
-        }
+        val firstItem = if (clip != null && clip.itemCount > 0) clip.getItemAt(0) else null
+        val text = firstItem?.coerceToText(this)?.toString().orEmpty()
+        val itemUri = firstItem?.uri
+        val isImageUri = itemUri != null && (
+            clip?.description?.hasMimeType("image/*") == true ||
+                contentResolver.getType(itemUri)?.startsWith("image/") == true
+            )
         val latency = SystemClock.elapsedRealtime() - startTimeMs
 
         if (SensitiveClipboardFilter.isSensitive(clip?.description, text)) {
             SpikeState.onServiceStatus?.invoke("Skipped sensitive clipboard content")
+        } else if (isImageUri && itemUri != null) {
+            ConnectionHub.activeClient?.sendClipboardImageUri(itemUri)
         } else if (text.isNotEmpty()) {
             val hash = ClipboardEchoSuppressor.fnv1a64(text)
             if (!SpikeState.clipboardEchoSuppressor.shouldSuppressOutbound(hash)) {
