@@ -134,6 +134,9 @@ public final class LocalServer: ObservableObject {
 
     // Outgoing file transfers (Mac -> Android)
     private var outgoingFiles: [String: URL] = [:]
+    private var bulkConnections: [String: NWConnection] = [:]
+    private var cancelledTransfers: Set<String> = []
+    private var advertiseBonjourEnabled: Bool = true
 
     // Authenticated device tokens (deviceId -> 256-bit hex token)
     private static let trustedTokensKey = "com.twoway.trustedDeviceTokens"
@@ -160,6 +163,9 @@ public final class LocalServer: ObservableObject {
         }
         self.notificationManager.onActionTriggered = { [weak self] action in
             self?.sendNotificationAction(action)
+        }
+        self.notificationManager.onNotificationDismissed = { [weak self] key in
+            self?.dismissNotification(notificationKey: key)
         }
         self.notificationManager.onCallActionTriggered = { [weak self] callId, action in
             self?.sendCallAction(callId: callId, action: action)
@@ -196,6 +202,7 @@ public final class LocalServer: ObservableObject {
 
         let targetPort: NWEndpoint.Port = preferredPort.flatMap { NWEndpoint.Port(rawValue: $0) } ?? .any
         let listener = try NWListener(using: params, on: targetPort)
+        self.advertiseBonjourEnabled = advertiseBonjour
         if advertiseBonjour {
             listener.service = NWListener.Service(name: Host.current().localizedName ?? "TwoWay Mac", type: "_twoway._tcp")
         }
@@ -516,9 +523,31 @@ public final class LocalServer: ObservableObject {
         try? data.write(to: url, options: .atomic)
     }
 
+    public func refreshBonjourAdvertising() {
+        guard isListening, advertiseBonjourEnabled, let listener else { return }
+        listener.service = NWListener.Service(name: Host.current().localizedName ?? "TwoWay Mac", type: "_twoway._tcp")
+        appendLog("Refreshed Bonjour service advertisement")
+    }
+
     public func dismissNotification(notificationKey: String) {
         notifications.removeAll { $0.notificationKey == notificationKey }
         notificationManager.remove(notificationKey: notificationKey)
+        let resolvedDevice = notificationToDeviceId[notificationKey]
+        if let conn = targetConnection(for: resolvedDevice) {
+            sendEnvelope(.notificationDismissed(NotificationDismissedPayload(notificationKey: notificationKey)), on: conn)
+        }
+    }
+
+    public func cancelTransfer(id: String) {
+        cancelledTransfers.insert(id)
+        outgoingFiles.removeValue(forKey: id)
+        incomingOffers.removeValue(forKey: id)
+        activeWriters.removeValue(forKey: id)?.abort()
+        if let conn = bulkConnections.removeValue(forKey: id) {
+            conn.cancel()
+        }
+        updateTransferProgress(id: id, statusText: "Cancelled", isFinished: true)
+        scheduleTransferRemoval(id: id, delaySeconds: 1.5)
     }
 
     // MARK: - Connection Lifecycle
@@ -574,6 +603,7 @@ public final class LocalServer: ObservableObject {
         }
         if let transferId = bulkStreamTransferIds.removeValue(forKey: id) {
             activeWriters.removeValue(forKey: transferId)?.abort()
+            bulkConnections.removeValue(forKey: transferId)
         }
         if let primary = primaryControlConnection, ObjectIdentifier(primary) == id {
             primaryControlConnection = controlConnections.values.first
@@ -628,7 +658,7 @@ public final class LocalServer: ObservableObject {
         // Phase 1 Bulk Lane control frames
         if text.hasPrefix("BULK_INIT:") {
             let transferId = String(text.dropFirst("BULK_INIT:".count))
-            guard incomingOffers[transferId] != nil else {
+            guard !cancelledTransfers.contains(transferId), incomingOffers[transferId] != nil else {
                 sendText("BULK_ERROR:Unknown transferId", on: connection)
                 return
             }
@@ -640,19 +670,21 @@ public final class LocalServer: ObservableObject {
             }
             connectedClients = controlConnections.count
             bulkStreamTransferIds[connId] = transferId
+            bulkConnections[transferId] = connection
             sendText("BULK_READY:\(transferId)", on: connection)
             return
         }
 
         if text.hasPrefix("BULK_DONE:") {
             let transferId = String(text.dropFirst("BULK_DONE:".count))
+            bulkConnections.removeValue(forKey: transferId)
             finalizeIncomingTransfer(transferId: transferId, on: connection)
             return
         }
 
         if text.hasPrefix("BULK_PULL:") {
             let transferId = String(text.dropFirst("BULK_PULL:".count))
-            guard outgoingFiles[transferId] != nil else {
+            guard !cancelledTransfers.contains(transferId), outgoingFiles[transferId] != nil else {
                 sendText("BULK_ERROR:Unknown transferId", on: connection)
                 return
             }
@@ -662,6 +694,7 @@ public final class LocalServer: ObservableObject {
                 primaryControlConnection = controlConnections.values.first
             }
             connectedClients = controlConnections.count
+            bulkConnections[transferId] = connection
             streamOutgoingFile(transferId: transferId, on: connection)
             return
         }
@@ -988,6 +1021,8 @@ public final class LocalServer: ObservableObject {
             if chunk.isEmpty {
                 try? state.handle.close()
                 Task { @MainActor [weak self] in
+                    self?.bulkConnections.removeValue(forKey: transferId)
+                    if self?.cancelledTransfers.contains(transferId) == true { return }
                     self?.sendText("BULK_DONE:\(transferId)", on: connection)
                     self?.updateTransferProgress(id: transferId, bytesTransferred: totalSize, statusText: "Sent", isFinished: true)
                     self?.scheduleTransferRemoval(id: transferId)

@@ -311,6 +311,23 @@ class Phase0SpikeTests {
             assertEquals("act_1", capturedAction)
             assertEquals("On my way!", capturedReply)
             assertTrue(logs.contains("Sent reply from Mac: \"On my way!\""))
+
+            var dismissedKey: String? = null
+            val prevDismiss = SpikeState.onDismissNotification
+            try {
+                SpikeState.onDismissNotification = { k -> dismissedKey = k }
+                val dismissJson = WireCodec.encodeEnvelope(
+                    sequenceId = 43,
+                    payloadKey = "notificationDismissed",
+                    payloadObj = org.json.JSONObject().apply {
+                        put("notificationKey", "0|com.whatsapp|1|tag|1000")
+                    }
+                )
+                client.handleControlText(dummyWs, dismissJson)
+                assertEquals("0|com.whatsapp|1|tag|1000", dismissedKey)
+            } finally {
+                SpikeState.onDismissNotification = prevDismiss
+            }
         } finally {
             SpikeState.onExecuteNotificationAction = prevHook
             client.close()

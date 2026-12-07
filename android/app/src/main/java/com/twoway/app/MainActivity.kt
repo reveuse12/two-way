@@ -697,6 +697,14 @@ fun TwoWayLandingPage(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (t.isError) Color(0xFFDC2626) else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    if (!t.isDone) {
+                                        TextButton(
+                                            onClick = { ConnectionHub.activeClient?.cancelTransfer(t.transferId) },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                        ) {
+                                            Text("✕", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                    }
                                 }
                                 LinearProgressIndicator(
                                     progress = { frac },

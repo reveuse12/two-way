@@ -20,6 +20,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.format.Formatter
+import android.util.Base64
 import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.core.content.ContextCompat
@@ -66,6 +67,8 @@ class DualLaneClient(
     private val pendingEnvelopes = ConcurrentLinkedQueue<(Long) -> String>()
     private val pendingOutgoing = ConcurrentHashMap<String, Pair<FileOfferPayload, File>>()
     private val pendingIncoming = ConcurrentHashMap<String, FileOfferPayload>()
+    private val activeBulkSockets = ConcurrentHashMap<String, WebSocket>()
+    private val cancelledTransfers = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var activeAlarmPlayer: MediaPlayer? = null
 
     private fun resolvedDeviceId(): String {
@@ -334,6 +337,28 @@ class DualLaneClient(
         Log.d("TwoWay", "Offered $fileName ($fileSize bytes) id=${offer.transferId}")
     }
 
+    fun cancelTransfer(transferId: String) {
+        cancelledTransfers.add(transferId)
+        val pending = pendingOutgoing.remove(transferId)
+        pending?.second?.delete()
+        pendingIncoming.remove(transferId)
+        activeBulkSockets.remove(transferId)?.close(1000, "Cancelled")
+        val notifId = 3000 + ((transferId.hashCode() and 0x7FFFFFFF) % 100_000)
+        context?.getSystemService(NotificationManager::class.java)?.cancel(notifId)
+        emitTransferProgress(
+            FileTransferStatus(
+                transferId = transferId,
+                fileName = pending?.first?.fileName ?: "Transfer",
+                direction = if (pending != null) "Sending" else "Receiving",
+                bytesTransferred = 0L,
+                totalBytes = pending?.first?.fileSize ?: 0L,
+                statusText = "Cancelled",
+                isDone = true,
+                isError = true
+            )
+        )
+    }
+
     fun close() {
         isClosedByUser = true
         isReady = false
@@ -377,12 +402,17 @@ class DualLaneClient(
             }
             "clipboard" -> {
                 val clipText = obj.optString("text")
+                val imageB64 = obj.optString("imagePngBase64")
                 val hash = obj.optLong("contentHash", ClipboardEchoSuppressor.fnv1a64(clipText))
                 if (clipText.isNotEmpty()) {
                     SpikeState.clipboardEchoSuppressor.recordInbound(hash)
                     val cm = context?.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText("TwoWay", clipText))
                     onLog("Clipboard from Mac (${clipText.length} chars)")
+                } else if (imageB64.isNotEmpty()) {
+                    runCatching { Base64.decode(imageB64, Base64.DEFAULT) }.getOrNull()?.let { png ->
+                        applyInboundClipboardImage(png, hash)
+                    }
                 }
             }
             "media" -> {
@@ -404,6 +434,12 @@ class DualLaneClient(
                 val b64 = SpikeState.getCachedIconBase64?.invoke(pkg, hash)
                 if (b64 != null) {
                     ws.send(WireCodec.iconResponse(outboundSeq.incrementAndGet(), pkg, hash, b64))
+                }
+            }
+            "notificationDismissed" -> {
+                val notifKey = obj.optString("notificationKey")
+                if (notifKey.isNotEmpty()) {
+                    SpikeState.onDismissNotification?.invoke(notifKey)
                 }
             }
             "notificationAction", "action" -> {
@@ -453,19 +489,22 @@ class DualLaneClient(
                     fileName = obj.optString("fileName"),
                     mimeType = obj.optString("mimeType", "application/octet-stream"),
                     fileSize = obj.optLong("fileSize"),
-                    sha256Hash = obj.optString("sha256Hash")
+                    sha256Hash = obj.optString("sha256Hash"),
+                    isClipboardImage = obj.optBoolean("isClipboardImage", false)
                 )
                 pendingIncoming[offer.transferId] = offer
-                emitTransferProgress(
-                    FileTransferStatus(
-                        transferId = offer.transferId,
-                        fileName = offer.fileName,
-                        direction = "Receiving",
-                        bytesTransferred = 0L,
-                        totalBytes = offer.fileSize,
-                        statusText = "Receiving..."
+                if (!offer.isClipboardImage) {
+                    emitTransferProgress(
+                        FileTransferStatus(
+                            transferId = offer.transferId,
+                            fileName = offer.fileName,
+                            direction = "Receiving",
+                            bytesTransferred = 0L,
+                            totalBytes = offer.fileSize,
+                            statusText = "Receiving..."
+                        )
                     )
-                )
+                }
                 ws.send(WireCodec.fileAck(outboundSeq.incrementAndGet(), offer.transferId, accepted = true))
                 downloadOverBulkLane(offer)
             }
@@ -554,6 +593,11 @@ class DualLaneClient(
 
         okHttp.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                activeBulkSockets[offer.transferId] = webSocket
+                if (cancelledTransfers.contains(offer.transferId)) {
+                    webSocket.close(1000, "Cancelled")
+                    return
+                }
                 webSocket.send("BULK_INIT:${offer.transferId}")
             }
 
@@ -565,10 +609,11 @@ class DualLaneClient(
                             var sentBytes = 0L
                             var lastUiAt = 0L
                             stagedFile.inputStream().use { input ->
-                                while (!isClosedByUser) {
-                                    while (webSocket.queueSize() > 2 * 1024 * 1024 && !isClosedByUser) {
+                                while (!isClosedByUser && !cancelledTransfers.contains(offer.transferId)) {
+                                    while (webSocket.queueSize() > 2 * 1024 * 1024 && !isClosedByUser && !cancelledTransfers.contains(offer.transferId)) {
                                         Thread.sleep(15)
                                     }
+                                    if (cancelledTransfers.contains(offer.transferId)) break
                                     val read = input.read(buf)
                                     if (read <= 0) break
                                     if (!webSocket.send(buf.toByteString(0, read))) break
@@ -588,6 +633,11 @@ class DualLaneClient(
                                         )
                                     }
                                 }
+                            }
+                            if (cancelledTransfers.contains(offer.transferId)) {
+                                stagedFile.delete()
+                                webSocket.close(1000, "Cancelled")
+                                return@execute
                             }
                             emitTransferProgress(
                                 FileTransferStatus(
@@ -670,6 +720,7 @@ class DualLaneClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                activeBulkSockets.remove(offer.transferId)
                 stagedFile.delete()
             }
         })
@@ -689,6 +740,7 @@ class DualLaneClient(
 
         okHttp.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                activeBulkSockets[offer.transferId] = webSocket
                 webSocket.send("BULK_PULL:${offer.transferId}")
             }
 
@@ -697,43 +749,50 @@ class DualLaneClient(
                 tempOut.write(arr)
                 digest.update(arr)
                 receivedBytes += arr.size
-                val now = System.currentTimeMillis()
-                if (now - lastUiAt >= 120L || receivedBytes >= offer.fileSize) {
-                    lastUiAt = now
-                    emitTransferProgress(
-                        FileTransferStatus(
-                            transferId = offer.transferId,
-                            fileName = offer.fileName,
-                            direction = "Receiving",
-                            bytesTransferred = receivedBytes,
-                            totalBytes = offer.fileSize,
-                            statusText = "Receiving..."
+                if (!offer.isClipboardImage) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastUiAt >= 120L || receivedBytes >= offer.fileSize) {
+                        lastUiAt = now
+                        emitTransferProgress(
+                            FileTransferStatus(
+                                transferId = offer.transferId,
+                                fileName = offer.fileName,
+                                direction = "Receiving",
+                                bytesTransferred = receivedBytes,
+                                totalBytes = offer.fileSize,
+                                statusText = "Receiving..."
+                            )
                         )
-                    )
+                    }
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (text == "BULK_DONE:${offer.transferId}") {
                     finished = true
+                    activeBulkSockets.remove(offer.transferId)
                     runCatching { tempOut.close() }
                     val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                     if (actualSha.equals(offer.sha256Hash, ignoreCase = true)) {
-                        val effectiveMime = resolveEffectiveMime(offer.fileName, offer.mimeType)
-                        val savedUri = saveFileToDownloads(offer, tempFile, effectiveMime)
-                        showReceivedFileNotification(offer, savedUri, effectiveMime)
-                        emitTransferProgress(
-                            FileTransferStatus(
-                                transferId = offer.transferId,
-                                fileName = offer.fileName,
-                                direction = "Receiving",
-                                bytesTransferred = offer.fileSize,
-                                totalBytes = offer.fileSize,
-                                statusText = "Saved",
-                                isDone = true
+                        if (offer.isClipboardImage) {
+                            applyInboundClipboardImage(tempFile.readBytes(), null)
+                        } else {
+                            val effectiveMime = resolveEffectiveMime(offer.fileName, offer.mimeType)
+                            val savedUri = saveFileToDownloads(offer, tempFile, effectiveMime)
+                            showReceivedFileNotification(offer, savedUri, effectiveMime)
+                            emitTransferProgress(
+                                FileTransferStatus(
+                                    transferId = offer.transferId,
+                                    fileName = offer.fileName,
+                                    direction = "Receiving",
+                                    bytesTransferred = offer.fileSize,
+                                    totalBytes = offer.fileSize,
+                                    statusText = "Saved",
+                                    isDone = true
+                                )
                             )
-                        )
-                        onLog("Received from Mac: ${offer.fileName}")
+                            onLog("Received from Mac: ${offer.fileName}")
+                        }
                     } else {
                         emitTransferProgress(
                             FileTransferStatus(
@@ -755,6 +814,7 @@ class DualLaneClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                activeBulkSockets.remove(offer.transferId)
                 if (!finished) {
                     finished = true
                     runCatching { tempOut.close() }
@@ -776,6 +836,7 @@ class DualLaneClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                activeBulkSockets.remove(offer.transferId)
                 if (!finished) {
                     finished = true
                     runCatching { tempOut.close() }
@@ -783,6 +844,27 @@ class DualLaneClient(
                 }
             }
         })
+    }
+
+    private fun applyInboundClipboardImage(pngBytes: ByteArray, hash: Long?) {
+        val ctx = context ?: return
+        runCatching {
+            if (hash != null) {
+                SpikeState.clipboardEchoSuppressor.recordInbound(hash)
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "twoway_clip_${System.currentTimeMillis()}.png")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TwoWay")
+            }
+            val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
+            ctx.contentResolver.openOutputStream(uri)?.use { it.write(pngBytes) }
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newUri(ctx.contentResolver, "TwoWay Image", uri))
+            onLog("Clipboard image from Mac")
+        }.onFailure { err ->
+            Log.e("TwoWay", "Failed to apply clipboard image", err)
+        }
     }
 
     private fun resolveEffectiveMime(fileName: String, declaredMime: String): String {

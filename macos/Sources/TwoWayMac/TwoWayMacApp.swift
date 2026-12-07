@@ -130,6 +130,10 @@ final class LandingViewModel: ObservableObject {
             self.fingerprint = identity.sha256Fingerprint
             try server.start(identity: identity.identity, advertiseBonjour: true)
             server.clipboardWatcher.start()
+            connectionState.observeSleepWake { [weak self] in
+                self?.server.refreshBonjourAdvertising()
+                self?.refreshQR()
+            }
 
             Task {
                 for _ in 0..<20 {
@@ -288,6 +292,15 @@ private struct MenuBarPopoverView: View {
                                     Text(transfer.isFinished ? transfer.statusText : "\(Int((transfer.progress * 100).rounded()))%")
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(.secondary)
+                                    if !transfer.isFinished {
+                                        Button {
+                                            server.cancelTransfer(id: transfer.id)
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
                                 }
                                 ProgressView(value: transfer.progress)
                                     .progressViewStyle(.linear)
@@ -436,7 +449,10 @@ struct LandingView: View {
             }
 
             if !server.activeTransfers.isEmpty {
-                FileTransfersBanner(transfers: server.activeTransfers)
+                FileTransfersBanner(
+                    transfers: server.activeTransfers,
+                    onCancel: { id in server.cancelTransfer(id: id) }
+                )
             }
 
             ScrollView {
@@ -726,6 +742,27 @@ struct LandingView: View {
                         }
                         Text(notif.isSensitive ? "[Sensitive notification: Content protected by Android]" : notif.body)
                             .font(.caption)
+                        let buttonActions = notif.actions.filter { !$0.isQuickReply }
+                        if !buttonActions.isEmpty {
+                            HStack(spacing: 6) {
+                                ForEach(buttonActions) { actionSpec in
+                                    Button(actionSpec.title) {
+                                        let ok = server.sendNotificationAction(
+                                            NotificationActionPayload(
+                                                notificationKey: notif.notificationKey,
+                                                actionKey: actionSpec.actionKey,
+                                                replyText: ""
+                                            )
+                                        )
+                                        if !ok {
+                                            vm.errorMessage = "Phone is not connected — could not trigger action."
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
                         if let replySpec = notif.actions.first(where: { $0.isQuickReply }) {
                             let draftBinding = Binding(
                                 get: { vm.replyDrafts[notif.notificationKey] ?? "" },
@@ -963,6 +1000,7 @@ private struct ConnectedPhoneCard: View {
 
 private struct FileTransfersBanner: View {
     let transfers: [FileTransferProgress]
+    let onCancel: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -987,6 +1025,16 @@ private struct FileTransfersBanner: View {
                         Text(transferSummary(transfer))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
+                        if !transfer.isFinished {
+                            Button {
+                                onCancel(transfer.id)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Cancel transfer")
+                        }
                     }
                     ProgressView(value: transfer.progress)
                         .progressViewStyle(.linear)

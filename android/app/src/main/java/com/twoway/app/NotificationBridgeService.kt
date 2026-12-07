@@ -36,6 +36,9 @@ class NotificationBridgeService : NotificationListenerService() {
         SpikeState.onExecuteNotificationAction = { notifKey, actionKey, replyText ->
             executeAction(notifKey, actionKey, replyText)
         }
+        SpikeState.onDismissNotification = { notifKey ->
+            runCatching { cancelNotification(notifKey) }
+        }
         SpikeState.onCallAction = { callId, action ->
             val targetAction = if (action == "ANSWER") "answer" else "decline"
             val actions = activeActions[callId].orEmpty()

@@ -17,9 +17,14 @@ class MediaAndBatteryObserver(private val context: Context) {
     private var batteryReceiver: BroadcastReceiver? = null
     private var lastReportedLevel = -1
     private var lastReportedCharging: Boolean? = null
+    private var lastReportedNetwork: String = ""
+    private var activeMediaController: MediaController? = null
+    private var activeMediaCallback: MediaController.Callback? = null
+    private var sessionsChangedListener: MediaSessionManager.OnActiveSessionsChangedListener? = null
 
     fun start() {
         registerBatteryReceiver()
+        registerMediaSessionListener()
         syncActiveMediaSession()
     }
 
@@ -28,6 +33,60 @@ class MediaAndBatteryObserver(private val context: Context) {
             runCatching { context.unregisterReceiver(it) }
         }
         batteryReceiver = null
+        unregisterMediaSessionListener()
+    }
+
+    private fun registerMediaSessionListener() {
+        if (sessionsChangedListener != null) return
+        val manager = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager ?: return
+        val listenerComponent = ComponentName(context, NotificationBridgeService::class.java)
+        val listener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+            attachControllerCallback(controllers?.firstOrNull())
+            syncActiveMediaSession()
+        }
+        runCatching {
+            manager.addOnActiveSessionsChangedListener(listener, listenerComponent)
+            sessionsChangedListener = listener
+            attachControllerCallback(manager.getActiveSessions(listenerComponent).firstOrNull())
+        }
+    }
+
+    private fun unregisterMediaSessionListener() {
+        val manager = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
+        sessionsChangedListener?.let { listener ->
+            runCatching { manager?.removeOnActiveSessionsChangedListener(listener) }
+        }
+        sessionsChangedListener = null
+        activeMediaCallback?.let { cb ->
+            runCatching { activeMediaController?.unregisterCallback(cb) }
+        }
+        activeMediaCallback = null
+        activeMediaController = null
+    }
+
+    private fun attachControllerCallback(controller: MediaController?) {
+        if (controller?.sessionToken == activeMediaController?.sessionToken) return
+        activeMediaCallback?.let { cb ->
+            runCatching { activeMediaController?.unregisterCallback(cb) }
+        }
+        activeMediaController = controller
+        if (controller == null) {
+            activeMediaCallback = null
+            return
+        }
+        val cb = object : MediaController.Callback() {
+            override fun onPlaybackStateChanged(state: PlaybackState?) {
+                syncActiveMediaSession()
+            }
+
+            override fun onMetadataChanged(metadata: MediaMetadata?) {
+                syncActiveMediaSession()
+            }
+        }
+        runCatching {
+            controller.registerCallback(cb)
+            activeMediaCallback = cb
+        }
     }
 
     fun syncActiveMediaSession() {
@@ -69,9 +128,10 @@ class MediaAndBatteryObserver(private val context: Context) {
             status == BatteryManager.BATTERY_STATUS_FULL
         val net = activeNetworkType()
 
-        if (pct != lastReportedLevel || isCharging != lastReportedCharging) {
+        if (pct != lastReportedLevel || isCharging != lastReportedCharging || net != lastReportedNetwork) {
             lastReportedLevel = pct
             lastReportedCharging = isCharging
+            lastReportedNetwork = net
             ConnectionHub.activeClient?.sendBatteryStatus(pct, isCharging, net)
         }
     }
