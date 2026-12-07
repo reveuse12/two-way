@@ -123,6 +123,8 @@ class MainActivity : ComponentActivity() {
     private var isPairedState by mutableStateOf(false)
     private var pairedHostState by mutableStateOf("")
     private var pairedMacNameState by mutableStateOf("")
+    private var availableUpdateState by mutableStateOf<AppUpdateInfo?>(null)
+    private var updateCheckStatusState by mutableStateOf("")
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -204,6 +206,14 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        AppUpdateChecker.checkLatest(this) { info ->
+            runOnUiThread {
+                if (info != null && !AppUpdateChecker.isDismissed(this, info)) {
+                    availableUpdateState = info
+                }
+            }
+        }
+
         setContent {
             val colors = if (isSystemInDarkTheme()) TwoWayDarkColors else TwoWayLightColors
             MaterialTheme(colorScheme = colors) {
@@ -215,6 +225,30 @@ class MainActivity : ComponentActivity() {
                     pairedMacName = pairedMacNameState,
                     hasNotificationAccess = hasNotifAccessState,
                     hasPostNotifications = hasPostNotifState,
+                    availableUpdate = availableUpdateState,
+                    updateCheckStatus = updateCheckStatusState,
+                    onCheckForUpdate = {
+                        updateCheckStatusState = "Checking..."
+                        AppUpdateChecker.checkLatest(this) { info ->
+                            runOnUiThread {
+                                if (info != null) {
+                                    availableUpdateState = info
+                                    updateCheckStatusState = "Update available: ${info.versionTag}"
+                                } else {
+                                    updateCheckStatusState = "You're up to date"
+                                }
+                            }
+                        }
+                    },
+                    onInstallUpdate = { info ->
+                        runCatching {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl)))
+                        }
+                    },
+                    onDismissUpdate = { info ->
+                        AppUpdateChecker.dismiss(this, info)
+                        availableUpdateState = null
+                    },
                     onScanQr = { startQrScanner() },
                     onReconnect = {
                         macDiscovery?.restart() ?: ensureDiscovery()
@@ -386,6 +420,11 @@ fun TwoWayLandingPage(
     pairedMacName: String,
     hasNotificationAccess: Boolean,
     hasPostNotifications: Boolean,
+    availableUpdate: AppUpdateInfo?,
+    updateCheckStatus: String,
+    onCheckForUpdate: () -> Unit,
+    onInstallUpdate: (AppUpdateInfo) -> Unit,
+    onDismissUpdate: (AppUpdateInfo) -> Unit,
     onScanQr: () -> Unit,
     onReconnect: () -> Unit,
     onRequestPostNotifications: () -> Unit,
@@ -682,6 +721,37 @@ fun TwoWayLandingPage(
                             }
                         }
                     }
+
+                    // App Updates Card
+                    val appVersion = remember {
+                        runCatching {
+                            ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "1.0.0"
+                        }.getOrDefault("1.0.0")
+                    }
+                    OutlinedCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("App Updates", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    if (updateCheckStatus.isNotEmpty()) updateCheckStatus else "Version $appVersion",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            OutlinedButton(onClick = onCheckForUpdate, shape = RoundedCornerShape(10.dp)) {
+                                Text("Check")
+                            }
+                        }
+                    }
                 }
                 return@AnimatedContent
             }
@@ -693,6 +763,58 @@ fun TwoWayLandingPage(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                // Update Available Banner
+                AnimatedVisibility(
+                    visible = availableUpdate != null,
+                    enter = fadeIn(tween(220)) + expandVertically(spring(stiffness = Spring.StiffnessMediumLow)),
+                    exit = fadeOut(tween(160)) + shrinkVertically()
+                ) {
+                    availableUpdate?.let { update ->
+                        OutlinedCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.outlinedCardColors(containerColor = emerald.copy(alpha = 0.12f)),
+                            border = BorderStroke(1.dp, emerald.copy(alpha = 0.45f))
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "Update Available",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = emerald,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        update.releaseName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        "Tap Update to download the latest Android APK.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(onClick = { onDismissUpdate(update) }) {
+                                        Text("Later")
+                                    }
+                                    Button(
+                                        onClick = { onInstallUpdate(update) },
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) {
+                                        Text("Update")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Hero MacBook Card
                 OutlinedCard(
                     modifier = Modifier.fillMaxWidth(),

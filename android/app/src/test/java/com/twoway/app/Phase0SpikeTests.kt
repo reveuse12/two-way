@@ -333,4 +333,38 @@ class Phase0SpikeTests {
             client.close()
         }
     }
+
+    @Test
+    fun appUpdateCheckerDetectsNewerTagAndNewerAssetBuild() {
+        val sampleJson = """
+            {
+              "tag_name": "v1.0.1",
+              "name": "TwoWay v1.0.1",
+              "html_url": "https://github.com/reveuse12/two-way/releases/tag/v1.0.1",
+              "published_at": "2026-12-07T08:00:00Z",
+              "assets": [
+                {
+                  "name": "TwoWay-v1.0.1-android.apk",
+                  "updated_at": "2026-12-07T08:00:10Z",
+                  "browser_download_url": "https://github.com/reveuse12/two-way/releases/download/v1.0.1/TwoWay-v1.0.1-android.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        // 1. Newer tag triggers update
+        val newerTag = AppUpdateChecker.parseLatestRelease(sampleJson, "1.0.0-alpha", 1796630410000L)
+        assertNotNull(newerTag)
+        assertEquals("v1.0.1", newerTag!!.versionTag)
+        assertTrue(newerTag.downloadUrl.endsWith(".apk"))
+
+        // 2. Same tag within 5-min grace window does NOT trigger false update
+        val sameTagJson = sampleJson.replace("v1.0.1", "v1.0.0-alpha")
+        val assetMs = java.time.Instant.parse("2026-12-07T08:00:10Z").toEpochMilli()
+        assertNull(AppUpdateChecker.parseLatestRelease(sameTagJson, "1.0.0-alpha", assetMs - 60_000L))
+
+        // 3. Same tag uploaded >5 min after local build DOES trigger update
+        val newerAlpha = AppUpdateChecker.parseLatestRelease(sameTagJson, "1.0.0-alpha", assetMs - 10 * 60_000L)
+        assertNotNull(newerAlpha)
+    }
 }

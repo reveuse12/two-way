@@ -12,8 +12,9 @@ android {
         applicationId = "com.twoway.app"
         minSdk = 31
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-phase0"
+        versionCode = 2
+        versionName = "1.0.0-alpha"
+        resValue("string", "twoway_build_epoch_ms", System.currentTimeMillis().toString())
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
