@@ -27,6 +27,8 @@ object SpikeState {
     var onMediaCommand: ((command: String) -> Unit)? = null
     var onCallAction: ((callId: String, action: String) -> Unit)? = null
     var onTransferProgress: ((FileTransferStatus) -> Unit)? = null
+    var onPinPrompt: ((pinCode: String, hostName: String) -> Unit)? = null
+    var onPhotoPermissionRequired: ((Boolean) -> Unit)? = null
     val clipboardEchoSuppressor = ClipboardEchoSuppressor()
 }
 

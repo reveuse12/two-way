@@ -202,6 +202,18 @@ object WireCodec {
         return encodeEnvelope(sequenceId, "findPhone", obj)
     }
 
+    fun recentPhotosResponse(
+        sequenceId: Long,
+        photos: JSONArray,
+        permissionRequired: Boolean = false
+    ): String {
+        val obj = JSONObject().apply {
+            put("photos", photos)
+            put("permissionRequired", permissionRequired)
+        }
+        return encodeEnvelope(sequenceId, "recentPhotosResponse", obj)
+    }
+
     fun parsePayloadType(json: String): Pair<String, JSONObject>? {
         val root = runCatching { JSONObject(json) }.getOrNull() ?: return null
         val payload = root.optJSONObject("payload") ?: return null

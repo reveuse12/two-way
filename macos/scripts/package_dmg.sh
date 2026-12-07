@@ -41,6 +41,52 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     </array>
     <key>SUFeedURL</key>
     <string>https://updates.twoway.app/appcast.xml</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Any File or Folder</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.item</string>
+                <string>public.folder</string>
+            </array>
+        </dict>
+    </array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.twoway.mac.url</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>twoway</string>
+            </array>
+        </dict>
+    </array>
+    <key>NSServices</key>
+    <array>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key>
+                <string>Send to Phone with TwoWay</string>
+            </dict>
+            <key>NSMessage</key>
+            <string>sendToPhoneService</string>
+            <key>NSPortName</key>
+            <string>TwoWay</string>
+            <key>NSSendFileTypes</key>
+            <array>
+                <string>public.item</string>
+                <string>public.folder</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF

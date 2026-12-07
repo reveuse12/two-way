@@ -236,6 +236,17 @@ public final class MacNotificationManager: NSObject, ObservableObject {
         }
     }
 
+    public func presentBatteryAlert(title: String, body: String, identifier: String) {
+        guard hasBundle else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        content.interruptionLevel = .active
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request)
+    }
+
     public func remove(notificationKey: String) {
         guard hasBundle else { return }
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [notificationKey])

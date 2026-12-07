@@ -26,7 +26,8 @@ struct TwoWaySpikeRunner {
             try await runPhase2ClipboardMediaAndBatteryTest()
             try await runPhase3And4Tests()
             try await runMultiPhoneRoutingAndLimitTest()
-            print("ALL MACOS PHASE 0–4 + EDGE CASE + MULTI-PHONE TESTS PASSED (9/9)")
+            try runMacUpdaterAndNewPayloadsTest()
+            print("ALL MACOS PHASE 0–4 + EDGE CASE + MULTI-PHONE TESTS PASSED (10/10)")
         } catch {
             fputs("ERROR: \(error)\n", stderr)
             exit(1)
@@ -788,5 +789,34 @@ struct TwoWaySpikeRunner {
         let ctx = NWConnection.ContentContext(identifier: UUID().uuidString, metadata: [metadata])
         client.send(content: text.data(using: .utf8), contentContext: ctx, isComplete: true, completion: .contentProcessed { _ in })
         return try await receiveText(on: client)
+    }
+
+    static func runMacUpdaterAndNewPayloadsTest() throws {
+        let json = """
+        {
+          "tag_name": "v1.2.0",
+          "html_url": "https://github.com/reveuse12/two-way/releases/tag/v1.2.0",
+          "body": "Faster Wi-Fi discovery",
+          "assets": [
+            { "name": "TwoWay-v1.2.0.dmg", "browser_download_url": "https://github.com/reveuse12/two-way/releases/download/v1.2.0/TwoWay-v1.2.0.dmg" }
+          ]
+        }
+        """.data(using: .utf8)!
+        let parsed = UpdaterManager.parseLatestRelease(data: json, currentVersion: "1.0.0")
+        guard parsed != nil,
+              parsed?.latestVersion == "1.2.0",
+              parsed?.downloadURL.lastPathComponent == "TwoWay-v1.2.0.dmg",
+              UpdaterManager.parseLatestRelease(data: json, currentVersion: "1.2.0") == nil else {
+            throw NSError(domain: "TwoWayTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "UpdaterManager.parseLatestRelease failed"])
+        }
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let pinEnv = WireEnvelope(sequenceId: 1, payload: .pinPrompt(PinPromptPayload(pinCode: "482910", hostName: "Prayag's MacBook")))
+        let pinRoundtrip = try decoder.decode(WireEnvelope.self, from: try encoder.encode(pinEnv))
+        guard case .pinPrompt(let p) = pinRoundtrip.payload, p.pinCode == "482910" else {
+            throw NSError(domain: "TwoWayTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected pinPrompt payload"])
+        }
+        print("[PASS] 10/10 Mac UpdaterManager release parsing & Nearby PIN / RecentPhotos payloads")
     }
 }

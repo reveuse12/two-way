@@ -9,6 +9,13 @@ import java.net.Inet4Address
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
+data class NearbyMac(
+    val ip: String,
+    val port: Int,
+    val name: String,
+    val fingerprint: String
+)
+
 /**
  * Discovers TwoWay Mac instances advertising `_twoway._tcp.` on the local Wi-Fi via Android NSD (Bonjour).
  * Holds a Wi-Fi MulticastLock during discovery so mDNS responses are not filtered by Android,
@@ -16,6 +23,7 @@ import java.util.concurrent.Executors
  */
 class MacDiscovery(
     context: Context,
+    private val onMacFound: ((NearbyMac) -> Unit)? = null,
     private val onDiscovered: (ip: String, port: Int) -> Unit
 ) {
     private val appContext = context.applicationContext
@@ -82,6 +90,7 @@ class MacDiscovery(
                     val port = updatedInfo.port
                     if (!ipv4.isNullOrBlank() && port in 1..65535) {
                         onDiscovered(ipv4, port)
+                        emitNearbyMac(updatedInfo, ipv4, port)
                     }
                 }
 
@@ -108,10 +117,21 @@ class MacDiscovery(
                     val port = resolved.port
                     if (!ip.isBlank() && port in 1..65535) {
                         onDiscovered(ip, port)
+                        emitNearbyMac(resolved, ip, port)
                     }
                 }
             })
         }
+    }
+
+    private fun emitNearbyMac(info: NsdServiceInfo, ip: String, port: Int) {
+        val cb = onMacFound ?: return
+        val attrs = runCatching { info.attributes }.getOrNull().orEmpty()
+        val fp = attrs["fp"]?.let { String(it, Charsets.UTF_8).trim() }.orEmpty()
+        val name = attrs["name"]?.let { String(it, Charsets.UTF_8).trim() }
+            ?.takeIf { it.isNotEmpty() }
+            ?: info.serviceName.ifBlank { "TwoWay Mac" }
+        cb(NearbyMac(ip = ip, port = port, name = name, fingerprint = fp))
     }
 
     fun stop() {

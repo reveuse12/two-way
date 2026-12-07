@@ -34,6 +34,22 @@ public struct SyncHistoryEntry: Identifiable, Sendable {
     }
 }
 
+public struct PendingPinPairing: Identifiable, Sendable {
+    public let id: String // deviceId
+    public let deviceName: String
+    public let osVersion: String
+    public let pinCode: String
+    let connectionId: ObjectIdentifier
+
+    public init(id: String, deviceName: String, osVersion: String, pinCode: String, connectionId: ObjectIdentifier) {
+        self.id = id
+        self.deviceName = deviceName
+        self.osVersion = osVersion
+        self.pinCode = pinCode
+        self.connectionId = connectionId
+    }
+}
+
 public struct ConnectedPhone: Identifiable, Sendable {
     public let id: String
     public var deviceName: String
@@ -108,6 +124,13 @@ public final class LocalServer: ObservableObject {
     @Published public private(set) var connectedPhones: [String: ConnectedPhone] = [:]
     @Published public private(set) var pairedDevices: [PairedDeviceRecord] = []
     @Published public var selectedDeviceId: String?
+    @Published public private(set) var pendingPinPairing: PendingPinPairing?
+    @Published public private(set) var recentPhotos: [RecentPhotoItem] = []
+    @Published public private(set) var recentPhotosPermissionRequired: Bool = false
+    @Published public private(set) var isLoadingRecentPhotos: Bool = false
+    @Published public var batteryAlertsEnabled: Bool = true {
+        didSet { UserDefaults.standard.set(batteryAlertsEnabled, forKey: "twoway.batteryAlertsEnabled") }
+    }
 
     public var maxConnectedPhones: Int = 1 // 1 on Free tier, 2 on TwoWay Pro
     public var activePairingSession: PairingSession?
@@ -117,6 +140,9 @@ public final class LocalServer: ObservableObject {
     public var fileDestinationDir: URL?
 
     private var listener: NWListener?
+    private var serverCertFingerprint: String = ""
+    private var lowBatteryAlertSent: Set<String> = []
+    private var fullBatteryAlertSent: Set<String> = []
     private var controlConnections: [ObjectIdentifier: NWConnection] = [:]
     private var deviceConnections: [String: NWConnection] = [:]
     private var connectionToDeviceId: [ObjectIdentifier: String] = [:]
@@ -158,6 +184,9 @@ public final class LocalServer: ObservableObject {
         self.iconCache = iconCache
         self.notificationManager = notificationManager ?? MacNotificationManager()
         self.persistTrustedTokens = persistTrustedTokens
+        if UserDefaults.standard.object(forKey: "twoway.batteryAlertsEnabled") != nil {
+            self.batteryAlertsEnabled = UserDefaults.standard.bool(forKey: "twoway.batteryAlertsEnabled")
+        }
         if persistTrustedTokens {
             self.trustedDeviceTokens = Self.loadTrustedTokens()
             self.pairedDevices = Self.loadPairedDevices()
@@ -187,6 +216,7 @@ public final class LocalServer: ObservableObject {
 
     public func start(identity: SecIdentity, advertiseBonjour: Bool = true, preferredPort: UInt16? = 8899) throws {
         stop()
+        serverCertFingerprint = Self.certificateFingerprint(for: identity)
 
         let tlsOptions = NWProtocolTLS.Options()
         let secOptions = tlsOptions.securityProtocolOptions
@@ -208,7 +238,7 @@ public final class LocalServer: ObservableObject {
         let listener = try NWListener(using: params, on: targetPort)
         self.advertiseBonjourEnabled = advertiseBonjour
         if advertiseBonjour {
-            listener.service = NWListener.Service(name: Host.current().localizedName ?? "TwoWay Mac", type: "_twoway._tcp")
+            listener.service = makeBonjourService()
         }
 
         listener.stateUpdateHandler = { [weak self] state in
@@ -554,10 +584,70 @@ public final class LocalServer: ObservableObject {
         try? data.write(to: url, options: .atomic)
     }
 
+    private static func certificateFingerprint(for identity: SecIdentity) -> String {
+        var certRef: SecCertificate?
+        guard SecIdentityCopyCertificate(identity, &certRef) == errSecSuccess, let cert = certRef else {
+            return ""
+        }
+        let der = SecCertificateCopyData(cert) as Data
+        let digest = SHA256.hash(data: der)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func makeBonjourService() -> NWListener.Service {
+        let hostName = Host.current().localizedName ?? "TwoWay Mac"
+        var txt = NWTXTRecord(["name": hostName])
+        if !serverCertFingerprint.isEmpty {
+            txt["fp"] = serverCertFingerprint
+        }
+        return NWListener.Service(name: hostName, type: "_twoway._tcp", txtRecord: txt)
+    }
+
     public func refreshBonjourAdvertising() {
         guard isListening, advertiseBonjourEnabled, let listener else { return }
-        listener.service = NWListener.Service(name: Host.current().localizedName ?? "TwoWay Mac", type: "_twoway._tcp")
+        listener.service = makeBonjourService()
         appendLog("Refreshed Bonjour service advertisement")
+    }
+
+    public func confirmPendingPinPairing() {
+        guard let pending = pendingPinPairing else { return }
+        pendingPinPairing = nil
+        guard let connection = controlConnections[pending.connectionId] else {
+            appendLog("Pending PIN connection closed before confirmation")
+            return
+        }
+        let tokenBytes = (0..<32).map { _ in UInt8.random(in: 0...255) }
+        let issuedToken = tokenBytes.map { String(format: "%02x", $0) }.joined()
+        trustedDeviceTokens[pending.id] = issuedToken
+        saveTrustedTokens()
+        completeHelloHandshake(
+            deviceId: pending.id,
+            deviceName: pending.deviceName,
+            osVersion: pending.osVersion,
+            issuedToken: issuedToken,
+            on: connection
+        )
+    }
+
+    public func rejectPendingPinPairing() {
+        guard let pending = pendingPinPairing else { return }
+        pendingPinPairing = nil
+        if let connection = controlConnections[pending.connectionId] {
+            sendEnvelope(.error(ErrorPayload(code: 401, message: "Nearby pairing declined on Mac")), on: connection)
+            connection.cancel()
+        }
+        appendLog("Nearby PIN pairing declined for \(pending.deviceName)")
+    }
+
+    public func requestRecentPhotos(limit: Int = 12) {
+        guard let conn = targetConnection(for: nil) else { return }
+        isLoadingRecentPhotos = true
+        sendEnvelope(.recentPhotosRequest(RecentPhotosRequestPayload(limit: limit)), on: conn)
+    }
+
+    public func pullRecentPhoto(id: String) {
+        guard let conn = targetConnection(for: nil) else { return }
+        sendEnvelope(.pullPhotoRequest(PullPhotoRequestPayload(photoId: id)), on: conn)
     }
 
     public func removeLocalNotification(notificationKey: String) {
@@ -622,6 +712,9 @@ public final class LocalServer: ObservableObject {
     private func cleanupConnection(_ id: ObjectIdentifier) {
         controlConnections.removeValue(forKey: id)
         lastSequenceIds.removeValue(forKey: id)
+        if pendingPinPairing?.connectionId == id {
+            pendingPinPairing = nil
+        }
         if let devId = connectionToDeviceId.removeValue(forKey: id) {
             if deviceConnections[devId].map(ObjectIdentifier.init) == id {
                 deviceConnections.removeValue(forKey: devId)
@@ -762,7 +855,21 @@ public final class LocalServer: ObservableObject {
 
         case .hello(let hello):
             var issuedToken = ""
-            if !hello.pairingNonce.isEmpty {
+            if hello.pairingNonce == "NEARBY_PIN" {
+                let pin = String(format: "%06d", Int.random(in: 0...999_999))
+                let connId = ObjectIdentifier(connection)
+                pendingPinPairing = PendingPinPairing(
+                    id: hello.deviceId,
+                    deviceName: hello.deviceName,
+                    osVersion: hello.osVersion,
+                    pinCode: pin,
+                    connectionId: connId
+                )
+                let hostName = Host.current().localizedName ?? "TwoWay Mac"
+                sendEnvelope(.pinPrompt(PinPromptPayload(pinCode: pin, hostName: hostName)), on: connection)
+                appendLog("Nearby 6-digit PIN \(pin) sent for \(hello.deviceName) — awaiting confirmation")
+                return
+            } else if !hello.pairingNonce.isEmpty {
                 guard let session = activePairingSession, session.isNonceValid(hello.pairingNonce) else {
                     sendEnvelope(.error(ErrorPayload(code: 401, message: "Invalid or expired pairing nonce")), on: connection)
                     appendLog("Pairing nonce rejected for \(hello.deviceName)")
@@ -783,34 +890,13 @@ public final class LocalServer: ObservableObject {
                 }
                 issuedToken = expected
             }
-            let connId = ObjectIdentifier(connection)
-            if connectedPhones[hello.deviceId] == nil && connectedPhones.count >= maxConnectedPhones {
-                sendEnvelope(.error(ErrorPayload(
-                    code: 403,
-                    message: "Device limit reached (max \(maxConnectedPhones) phone\(maxConnectedPhones == 1 ? "" : "s")). Upgrade to TwoWay Pro for multi-device."
-                )), on: connection)
-                appendLog("Rejected \(hello.deviceName): max \(maxConnectedPhones) phone(s) reached")
-                return
-            }
-            if let previousConn = deviceConnections[hello.deviceId], ObjectIdentifier(previousConn) != connId {
-                connectionToDeviceId.removeValue(forKey: ObjectIdentifier(previousConn))
-                previousConn.cancel()
-            }
-            connectionToDeviceId[connId] = hello.deviceId
-            deviceConnections[hello.deviceId] = connection
-            let phone = connectedPhones[hello.deviceId] ?? ConnectedPhone(id: hello.deviceId, deviceName: hello.deviceName, osVersion: hello.osVersion)
-            connectedPhones[hello.deviceId] = phone
-            upsertPairedDevice(id: hello.deviceId, name: hello.deviceName, osVersion: hello.osVersion)
-            if selectedDeviceId == nil || selectedDeviceId == hello.deviceId {
-                selectPhone(hello.deviceId)
-            }
-            sendEnvelope(.capabilities(CapabilitiesPayload(
-                supportedFeatures: ["notifications", "quick_reply", "file_drop", "clipboard"],
-                authToken: issuedToken,
-                hostName: Host.current().localizedName ?? "TwoWay Mac"
-            )), on: connection)
-            recordHistory("device", "Connected to \(hello.deviceName)", "Android \(hello.osVersion)")
-            appendLog("DeviceHello accepted: \(hello.deviceName) (\(hello.osVersion))")
+            completeHelloHandshake(
+                deviceId: hello.deviceId,
+                deviceName: hello.deviceName,
+                osVersion: hello.osVersion,
+                issuedToken: issuedToken,
+                on: connection
+            )
 
         case .notification(let event):
             handleNotificationEvent(event, on: connection)
@@ -856,12 +942,42 @@ public final class LocalServer: ObservableObject {
             appendLog("Now Playing: \(media.title) — \(media.artist) (\(media.isPlaying ? "Playing" : "Paused"))")
 
         case .battery(let battery):
-            if let devId = connectionToDeviceId[ObjectIdentifier(connection)], var phone = connectedPhones[devId] {
+            let devId = connectionToDeviceId[ObjectIdentifier(connection)] ?? "default"
+            var deviceLabel = "Phone"
+            if let mappedId = connectionToDeviceId[ObjectIdentifier(connection)], var phone = connectedPhones[mappedId] {
                 phone.battery = battery
-                connectedPhones[devId] = phone
-                if selectedDeviceId == nil || selectedDeviceId == devId { latestBattery = battery }
+                connectedPhones[mappedId] = phone
+                deviceLabel = phone.deviceName
+                if selectedDeviceId == nil || selectedDeviceId == mappedId { latestBattery = battery }
             } else {
                 latestBattery = battery
+            }
+            if batteryAlertsEnabled {
+                if battery.levelPercent <= 15 && !battery.isCharging {
+                    if !lowBatteryAlertSent.contains(devId) {
+                        lowBatteryAlertSent.insert(devId)
+                        notificationManager.presentBatteryAlert(
+                            title: "\(deviceLabel) Battery Low (\(battery.levelPercent)%)",
+                            body: "Plug in your phone soon to keep TwoWay connected.",
+                            identifier: "battery-low-\(devId)"
+                        )
+                    }
+                } else if battery.levelPercent > 20 || battery.isCharging {
+                    lowBatteryAlertSent.remove(devId)
+                }
+
+                if battery.levelPercent >= 100 && battery.isCharging {
+                    if !fullBatteryAlertSent.contains(devId) {
+                        fullBatteryAlertSent.insert(devId)
+                        notificationManager.presentBatteryAlert(
+                            title: "\(deviceLabel) Fully Charged (100%)",
+                            body: "You can unplug your phone now.",
+                            identifier: "battery-full-\(devId)"
+                        )
+                    }
+                } else if battery.levelPercent < 95 || !battery.isCharging {
+                    fullBatteryAlertSent.remove(devId)
+                }
             }
             appendLog("Battery: \(battery.levelPercent)% \(battery.isCharging ? "⚡" : "") (\(battery.networkType))")
 
@@ -941,9 +1057,52 @@ public final class LocalServer: ObservableObject {
                 appendLog("Opened URL from Android: \(url.absoluteString)")
             }
 
+        case .recentPhotosResponse(let resp):
+            isLoadingRecentPhotos = false
+            recentPhotosPermissionRequired = resp.permissionRequired
+            recentPhotos = resp.photos
+            appendLog("Received \(resp.photos.count) recent phone photos (permissionRequired=\(resp.permissionRequired))")
+
         default:
             break
         }
+    }
+
+    private func completeHelloHandshake(
+        deviceId: String,
+        deviceName: String,
+        osVersion: String,
+        issuedToken: String,
+        on connection: NWConnection
+    ) {
+        let connId = ObjectIdentifier(connection)
+        if connectedPhones[deviceId] == nil && connectedPhones.count >= maxConnectedPhones {
+            sendEnvelope(.error(ErrorPayload(
+                code: 403,
+                message: "Device limit reached (max \(maxConnectedPhones) phone\(maxConnectedPhones == 1 ? "" : "s")). Upgrade to TwoWay Pro for multi-device."
+            )), on: connection)
+            appendLog("Rejected \(deviceName): max \(maxConnectedPhones) phone(s) reached")
+            return
+        }
+        if let previousConn = deviceConnections[deviceId], ObjectIdentifier(previousConn) != connId {
+            connectionToDeviceId.removeValue(forKey: ObjectIdentifier(previousConn))
+            previousConn.cancel()
+        }
+        connectionToDeviceId[connId] = deviceId
+        deviceConnections[deviceId] = connection
+        let phone = connectedPhones[deviceId] ?? ConnectedPhone(id: deviceId, deviceName: deviceName, osVersion: osVersion)
+        connectedPhones[deviceId] = phone
+        upsertPairedDevice(id: deviceId, name: deviceName, osVersion: osVersion)
+        if selectedDeviceId == nil || selectedDeviceId == deviceId {
+            selectPhone(deviceId)
+        }
+        sendEnvelope(.capabilities(CapabilitiesPayload(
+            supportedFeatures: ["notifications", "quick_reply", "file_drop", "clipboard", "recent_photos"],
+            authToken: issuedToken,
+            hostName: Host.current().localizedName ?? "TwoWay Mac"
+        )), on: connection)
+        recordHistory("device", "Connected to \(deviceName)", "Android \(osVersion)")
+        appendLog("DeviceHello accepted: \(deviceName) (\(osVersion))")
     }
 
     private func handleNotificationEvent(_ event: NotificationEventPayload, on connection: NWConnection) {

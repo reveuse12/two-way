@@ -68,4 +68,33 @@ public enum PairingQR {
         }
         return fallback
     }
+
+    public static func allReachableIPv4s() -> [(interface: String, ip: String)] {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return [] }
+        defer { freeifaddrs(ifaddr) }
+
+        var results: [(String, String)] = []
+        for ptr in sequence(first: firstAddr, next: { $0.pointee.ifa_next }) {
+            let flags = Int32(ptr.pointee.ifa_flags)
+            let addr = ptr.pointee.ifa_addr.pointee
+            if (flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK)) == (IFF_UP | IFF_RUNNING),
+               addr.sa_family == UInt8(AF_INET) {
+                let name = String(cString: ptr.pointee.ifa_name)
+                var hostname = [UInt8](repeating: 0, count: Int(NI_MAXHOST))
+                let res = hostname.withUnsafeMutableBufferPointer { buf in
+                    buf.baseAddress!.withMemoryRebound(to: CChar.self, capacity: Int(NI_MAXHOST)) { cbuf in
+                        getnameinfo(ptr.pointee.ifa_addr, socklen_t(addr.sa_len), cbuf, socklen_t(NI_MAXHOST), nil, 0, NI_NUMERICHOST)
+                    }
+                }
+                if res == 0 {
+                    let ip = String(decoding: hostname.prefix(while: { $0 != 0 }), as: UTF8.self)
+                    if !results.contains(where: { $0.1 == ip }) {
+                        results.append((name, ip))
+                    }
+                }
+            }
+        }
+        return results
+    }
 }

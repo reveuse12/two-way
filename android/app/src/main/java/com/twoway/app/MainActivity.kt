@@ -3,11 +3,14 @@ package com.twoway.app
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.format.Formatter
 import androidx.activity.ComponentActivity
@@ -120,11 +123,29 @@ class MainActivity : ComponentActivity() {
     private var macDiscovery: MacDiscovery? = null
     private var hasNotifAccessState by mutableStateOf(false)
     private var hasPostNotifState by mutableStateOf(false)
+    private var hasBatteryUnrestrictedState by mutableStateOf(false)
     private var isPairedState by mutableStateOf(false)
     private var pairedHostState by mutableStateOf("")
     private var pairedMacNameState by mutableStateOf("")
+    private var nearbyMacState by mutableStateOf<NearbyMac?>(null)
+    private var pendingPinCodeState by mutableStateOf("")
+    private var pendingPinHostState by mutableStateOf("")
+    private var photoPermissionRequiredState by mutableStateOf(false)
+    private var isCellularOnlyState by mutableStateOf(false)
     private var availableUpdateState by mutableStateOf<AppUpdateInfo?>(null)
     private var updateCheckStatusState by mutableStateOf("")
+
+    private val photoPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            photoPermissionRequiredState = false
+            ConnectionHub.activeClient?.sendRecentPhotos(12)
+            addLog("Photo access granted — synced recent photos to Mac")
+        } else {
+            addLog("Photo access denied")
+        }
+    }
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -159,10 +180,13 @@ class MainActivity : ComponentActivity() {
                 when {
                     status == "PAIRED" -> {
                         isPairedState = true
+                        pendingPinCodeState = ""
+                        pendingPinHostState = ""
                         observer.start()
                     }
                     status == "DISCONNECTED" -> {
                         isPairedState = false
+                        pendingPinCodeState = ""
                     }
                     status.startsWith("PAIRED_HOST:") -> {
                         pairedMacNameState = status.removePrefix("PAIRED_HOST:")
@@ -176,6 +200,17 @@ class MainActivity : ComponentActivity() {
             }
         }
         SpikeState.onMediaCommand = { cmd -> observer.executeCommand(cmd) }
+        SpikeState.onPinPrompt = { pin, host ->
+            runOnUiThread {
+                pendingPinCodeState = pin
+                pendingPinHostState = host
+            }
+        }
+        SpikeState.onPhotoPermissionRequired = { required ->
+            runOnUiThread {
+                photoPermissionRequiredState = required
+            }
+        }
         SpikeState.onTransferProgress = { status ->
             runOnUiThread {
                 val idx = transfersState.indexOfFirst { it.transferId == status.transferId }
@@ -225,6 +260,12 @@ class MainActivity : ComponentActivity() {
                     pairedMacName = pairedMacNameState,
                     hasNotificationAccess = hasNotifAccessState,
                     hasPostNotifications = hasPostNotifState,
+                    hasBatteryUnrestricted = hasBatteryUnrestrictedState,
+                    nearbyMac = nearbyMacState,
+                    pendingPinCode = pendingPinCodeState,
+                    pendingPinHost = pendingPinHostState,
+                    photoPermissionRequired = photoPermissionRequiredState,
+                    isCellularOnly = isCellularOnlyState,
                     availableUpdate = availableUpdateState,
                     updateCheckStatus = updateCheckStatusState,
                     onCheckForUpdate = {
@@ -283,10 +324,48 @@ class MainActivity : ComponentActivity() {
                     },
                     onConnectMac = { rawUri ->
                         val parsed = PairingParser.parse(rawUri)
-                        if (parsed == null) {
-                            addLog("Invalid twoway://pair URI")
-                        } else {
+                        if (parsed != null) {
                             connectWithParams(parsed, saveOnConnect = true)
+                        } else {
+                            val trimmed = rawUri.trim()
+                            val saved = PairedMacStore.load(this)
+                            if (saved != null && trimmed.isNotEmpty() && !trimmed.contains("://")) {
+                                val parts = trimmed.split(":")
+                                val host = parts[0].trim()
+                                val port = parts.getOrNull(1)?.toIntOrNull() ?: saved.port
+                                val direct = saved.copy(ip = host, port = port, nonce = "")
+                                connectWithParams(direct, saveOnConnect = true)
+                                addLog("Connecting directly to $host:$port")
+                            } else {
+                                addLog("Enter a twoway://pair link or <IP/Tailscale host> (after initial pair)")
+                            }
+                        }
+                    },
+                    onPairNearbyMac = { mac ->
+                        if (mac.fingerprint.isBlank()) {
+                            addLog("Nearby Mac fingerprint not ready yet — try QR or wait 2s")
+                        } else {
+                            val pinParams = PairingParams(
+                                ip = mac.ip,
+                                port = mac.port,
+                                certSha256 = mac.fingerprint,
+                                nonce = "NEARBY_PIN"
+                            )
+                            connectWithParams(pinParams, saveOnConnect = true)
+                            addLog("Requesting 6-digit PIN pairing with ${mac.name}...")
+                        }
+                    },
+                    onRequestPhotoPermission = {
+                        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            Manifest.permission.READ_MEDIA_IMAGES
+                        } else {
+                            Manifest.permission.READ_EXTERNAL_STORAGE
+                        }
+                        photoPermLauncher.launch(perm)
+                    },
+                    onOpenHotspotSettings = {
+                        runCatching {
+                            startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
                         }
                     },
                     onDisconnect = {
@@ -309,13 +388,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun ensureDiscovery() {
-        if (PairedMacStore.load(this) == null) return
         if (macDiscovery == null) {
-            val discovery = MacDiscovery(applicationContext) { ip, port ->
-                runOnUiThread {
-                    ConnectionHub.activeClient?.updateEndpoint(ip, port)
+            val discovery = MacDiscovery(
+                context = applicationContext,
+                onDiscovered = { ip, port ->
+                    runOnUiThread {
+                        if (PairedMacStore.load(this) != null) {
+                            ConnectionHub.activeClient?.updateEndpoint(ip, port)
+                        }
+                    }
+                },
+                onMacFound = { mac ->
+                    runOnUiThread {
+                        nearbyMacState = mac
+                    }
                 }
-            }
+            )
             discovery.start()
             macDiscovery = discovery
         }
@@ -329,6 +417,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissionStates()
+        ensureDiscovery()
     }
 
     private fun handleDeepLink(intent: Intent?) {
@@ -382,6 +471,14 @@ class MainActivity : ComponentActivity() {
         } else {
             true
         }
+        val pm = getSystemService(POWER_SERVICE) as? PowerManager
+        hasBatteryUnrestrictedState = pm?.isIgnoringBatteryOptimizations(packageName) == true
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+        isCellularOnlyState = caps != null &&
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     }
 
     private fun sendPickedFiles(uris: List<Uri>) {
@@ -420,6 +517,12 @@ fun TwoWayLandingPage(
     pairedMacName: String,
     hasNotificationAccess: Boolean,
     hasPostNotifications: Boolean,
+    hasBatteryUnrestricted: Boolean,
+    nearbyMac: NearbyMac?,
+    pendingPinCode: String,
+    pendingPinHost: String,
+    photoPermissionRequired: Boolean,
+    isCellularOnly: Boolean,
     availableUpdate: AppUpdateInfo?,
     updateCheckStatus: String,
     onCheckForUpdate: () -> Unit,
@@ -435,6 +538,9 @@ fun TwoWayLandingPage(
     onPickAndSendPhotos: () -> Unit,
     onPickAndSendFile: () -> Unit,
     onConnectMac: (String) -> Unit,
+    onPairNearbyMac: (NearbyMac) -> Unit,
+    onRequestPhotoPermission: () -> Unit,
+    onOpenHotspotSettings: () -> Unit,
     onDisconnect: () -> Unit,
     onClearHistory: () -> Unit
 ) {
@@ -815,6 +921,110 @@ fun TwoWayLandingPage(
                     }
                 }
 
+                // First-Run 3-Step Setup Stepper
+                AnimatedVisibility(
+                    visible = !hasNotificationAccess || !hasPostNotifications || !hasBatteryUnrestricted,
+                    enter = fadeIn(tween(220)) + expandVertically(),
+                    exit = fadeOut(tween(160)) + shrinkVertically()
+                ) {
+                    val doneSteps = listOf(hasNotificationAccess, hasPostNotifications, hasBatteryUnrestricted).count { it }
+                    OutlinedCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Quick Setup ($doneSteps/3)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text("Required for reliable sync", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            SetupRow("1. Notification Access", hasNotificationAccess, onOpenNotificationAccess)
+                            SetupRow("2. Show Alerts", hasPostNotifications, onRequestPostNotifications)
+                            SetupRow("3. Battery Unrestricted", hasBatteryUnrestricted, onOpenBatterySettings)
+                        }
+                    }
+                }
+
+                // 6-Digit Nearby PIN Prompt
+                AnimatedVisibility(visible = pendingPinCode.isNotEmpty()) {
+                    OutlinedCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.outlinedCardColors(containerColor = emerald.copy(alpha = 0.12f)),
+                        border = BorderStroke(1.dp, emerald.copy(alpha = 0.45f))
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Confirm on ${pendingPinHost.ifBlank { "MacBook" }}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text("Tap Confirm on your Mac if this code matches:", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Text(
+                                pendingPinCode,
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = emerald
+                            )
+                        }
+                    }
+                }
+
+                // Photo Access Banner for Mac Recent Phone Photos Strip
+                AnimatedVisibility(visible = isPaired && photoPermissionRequired) {
+                    OutlinedCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Recent Photos for Mac", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text("Allow photo access so your Mac can browse & pull recent camera photos.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Button(onClick = onRequestPhotoPermission, shape = RoundedCornerShape(10.dp)) {
+                                Text("Allow")
+                            }
+                        }
+                    }
+                }
+
+                // Off Wi-Fi / Hotspot Quick-Toggle Prompt
+                AnimatedVisibility(visible = !isPaired && pairedHost.isNotEmpty() && isCellularOnly) {
+                    OutlinedCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("On Mobile Data", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text("Turn on Wi-Fi, Hotspot, or Tailscale VPN to reach your Mac.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            OutlinedButton(onClick = onOpenHotspotSettings, shape = RoundedCornerShape(10.dp)) {
+                                Text("Network")
+                            }
+                        }
+                    }
+                }
+
                 // Hero MacBook Card
                 OutlinedCard(
                     modifier = Modifier.fillMaxWidth(),
@@ -858,6 +1068,32 @@ fun TwoWayLandingPage(
                         }
 
                         if (!isPaired) {
+                            if (nearbyMac != null && pendingPinCode.isEmpty()) {
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = emerald.copy(alpha = 0.12f),
+                                    border = BorderStroke(1.dp, emerald.copy(alpha = 0.4f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("Nearby MacBook Found", style = MaterialTheme.typography.labelSmall, color = emerald, fontWeight = FontWeight.SemiBold)
+                                            Text("${nearbyMac.name} (${nearbyMac.ip})", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                        }
+                                        Button(
+                                            onClick = { onPairNearbyMac(nearbyMac) },
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) {
+                                            Text("Tap to Pair")
+                                        }
+                                    }
+                                }
+                            }
+
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Button(
                                     onClick = onScanQr,
@@ -870,7 +1106,7 @@ fun TwoWayLandingPage(
                                     onClick = { showPasteUri = !showPasteUri },
                                     shape = RoundedCornerShape(10.dp)
                                 ) {
-                                    Text(if (showPasteUri) "Hide" else "Paste URI")
+                                    Text(if (showPasteUri) "Hide" else "Link / IP")
                                 }
                             }
 
@@ -883,7 +1119,7 @@ fun TwoWayLandingPage(
                                     OutlinedTextField(
                                         value = pairUri,
                                         onValueChange = { pairUri = it },
-                                        label = { Text("Paste pairing link") },
+                                        label = { Text("twoway://pair link or Tailscale/LAN IP") },
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth(),
                                         shape = RoundedCornerShape(10.dp)

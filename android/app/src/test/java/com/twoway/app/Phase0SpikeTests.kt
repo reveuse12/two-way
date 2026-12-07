@@ -149,6 +149,26 @@ class Phase0SpikeTests {
         assertNotNull(parsedOffer)
         assertEquals("fileOffer", parsedOffer!!.first)
         assertEquals("photo.jpg", parsedOffer.second.getString("fileName"))
+
+        val photosJson = WireCodec.recentPhotosResponse(
+            sequenceId = 9,
+            photos = org.json.JSONArray().apply {
+                put(org.json.JSONObject().apply {
+                    put("id", "42")
+                    put("fileName", "IMG_42.jpg")
+                    put("mimeType", "image/jpeg")
+                    put("fileSize", 2048)
+                    put("dateTakenMs", 1700000000000L)
+                    put("thumbnailBase64", "AAAA")
+                })
+            },
+            permissionRequired = false
+        )
+        val parsedPhotos = WireCodec.parsePayloadType(photosJson)
+        assertNotNull(parsedPhotos)
+        assertEquals("recentPhotosResponse", parsedPhotos!!.first)
+        assertEquals(false, parsedPhotos.second.getBoolean("permissionRequired"))
+        assertEquals(1, parsedPhotos.second.getJSONArray("photos").length())
     }
 
     @Test

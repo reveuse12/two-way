@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -24,6 +25,7 @@ import android.provider.OpenableColumns
 import android.text.format.Formatter
 import android.util.Base64
 import android.util.Log
+import android.util.Size
 import android.webkit.MimeTypeMap
 import androidx.core.content.ContextCompat
 import okhttp3.OkHttpClient
@@ -32,6 +34,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -598,6 +601,114 @@ class DualLaneClient(
                 playFindPhoneAlarm(sec)
                 onLog("Ringing phone for ${sec}s (Find My Phone)")
             }
+            "pinPrompt" -> {
+                val pinCode = obj.optString("pinCode")
+                val hostName = obj.optString("hostName", "TwoWay Mac")
+                if (pinCode.isNotEmpty()) {
+                    SpikeState.onPinPrompt?.invoke(pinCode, hostName)
+                    onLog("Confirm pairing PIN $pinCode on $hostName")
+                }
+            }
+            "recentPhotosRequest" -> {
+                val limit = obj.optInt("limit", 12).coerceIn(1, 20)
+                sendRecentPhotos(limit)
+            }
+            "pullPhotoRequest" -> {
+                val photoId = obj.optString("photoId").toLongOrNull()
+                if (photoId != null) {
+                    val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, photoId)
+                    sendFileUri(uri)
+                    onLog("Sending requested photo #$photoId to Mac")
+                }
+            }
+        }
+    }
+
+    fun sendRecentPhotos(limit: Int = 12) {
+        val ctx = context ?: return
+        scheduler.execute {
+            val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                Manifest.permission.READ_MEDIA_IMAGES
+            } else {
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            }
+            val granted = ContextCompat.checkSelfPermission(ctx, permission) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                SpikeState.onPhotoPermissionRequired?.invoke(true)
+                controlSocket?.send(WireCodec.recentPhotosResponse(outboundSeq.incrementAndGet(), JSONArray(), permissionRequired = true))
+                return@execute
+            }
+            SpikeState.onPhotoPermissionRequired?.invoke(false)
+
+            val photosArray = JSONArray()
+            val projection = arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.MIME_TYPE,
+                MediaStore.Images.Media.SIZE,
+                MediaStore.Images.Media.DATE_TAKEN
+            )
+            val sortOrder = "${MediaStore.Images.Media.DATE_TAKEN} DESC"
+            runCatching {
+                ctx.contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    null,
+                    null,
+                    sortOrder
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                    val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+                    val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.MIME_TYPE)
+                    val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
+                    val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
+
+                    var count = 0
+                    while (cursor.moveToNext() && count < limit) {
+                        val id = cursor.getLong(idCol)
+                        val fileName = cursor.getString(nameCol) ?: "photo_$id.jpg"
+                        val mime = cursor.getString(mimeCol) ?: "image/jpeg"
+                        val size = cursor.getLong(sizeCol).coerceAtLeast(0L)
+                        val dateTaken = cursor.getLong(dateCol)
+                        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+
+                        val thumbBase64 = runCatching {
+                            val bmp: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                ctx.contentResolver.loadThumbnail(uri, Size(160, 160), null)
+                            } else {
+                                @Suppress("DEPRECATION")
+                                MediaStore.Images.Thumbnails.getThumbnail(
+                                    ctx.contentResolver,
+                                    id,
+                                    MediaStore.Images.Thumbnails.MINI_KIND,
+                                    null
+                                )
+                            }
+                            if (bmp != null) {
+                                val baos = ByteArrayOutputStream()
+                                bmp.compress(Bitmap.CompressFormat.JPEG, 72, baos)
+                                bmp.recycle()
+                                Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                            } else {
+                                ""
+                            }
+                        }.getOrDefault("")
+
+                        photosArray.put(
+                            JSONObject().apply {
+                                put("id", id.toString())
+                                put("fileName", fileName)
+                                put("mimeType", mime)
+                                put("fileSize", size)
+                                put("dateTakenMs", dateTaken)
+                                put("thumbnailBase64", thumbBase64)
+                            }
+                        )
+                        count++
+                    }
+                }
+            }
+            controlSocket?.send(WireCodec.recentPhotosResponse(outboundSeq.incrementAndGet(), photosArray, permissionRequired = false))
         }
     }
 

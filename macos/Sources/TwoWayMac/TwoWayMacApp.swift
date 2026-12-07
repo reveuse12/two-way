@@ -96,8 +96,30 @@ private struct TwoWayBrandMark: View {
     }
 }
 
+@MainActor
+final class TwoWayAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.servicesProvider = self
+        NSUpdateDynamicServices()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        LandingViewModel.shared?.handleIncomingOpenURLs(urls)
+    }
+
+    @objc func sendToPhoneService(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        let urls = (pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        if urls.isEmpty {
+            error.pointee = "No files selected to send with TwoWay." as NSString
+            return
+        }
+        LandingViewModel.shared?.handleIncomingOpenURLs(urls)
+    }
+}
+
 @main
 struct TwoWayMacApp: App {
+    @NSApplicationDelegateAdaptor(TwoWayAppDelegate.self) private var appDelegate
     @StateObject private var viewModel = LandingViewModel()
     @Environment(\.openWindow) private var openWindow
 
@@ -127,6 +149,8 @@ struct TwoWayMacApp: App {
 
 @MainActor
 final class LandingViewModel: ObservableObject {
+    weak static var shared: LandingViewModel?
+
     @Published var server = LocalServer()
     @Published var entitlements = EntitlementManager()
     @Published var updater = UpdaterManager()
@@ -147,14 +171,31 @@ final class LandingViewModel: ObservableObject {
     private let identityStore = IdentityStore()
     private var cancellables = Set<AnyCancellable>()
     private var started = false
+    private var pendingOpenURLs: [URL] = []
 
     init() {
         launchAtLogin = SMAppService.mainApp.status == .enabled
+        Self.shared = self
         server.objectWillChange
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
+        updater.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+    }
+
+    func handleIncomingOpenURLs(_ urls: [URL]) {
+        let fileURLs = urls.filter { $0.isFileURL }
+        guard !fileURLs.isEmpty else { return }
+        if started && server.isListening {
+            dropFiles(fileURLs)
+        } else {
+            pendingOpenURLs.append(contentsOf: fileURLs)
+        }
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -212,6 +253,7 @@ final class LandingViewModel: ObservableObject {
             self.fingerprint = identity.sha256Fingerprint
             try server.start(identity: identity.identity, advertiseBonjour: true)
             server.clipboardWatcher.start()
+            updater.checkForUpdates()
             connectionState.observeSleepWake { [weak self] in
                 self?.server.refreshBonjourAdvertising()
                 self?.refreshQR()
@@ -223,6 +265,11 @@ final class LandingViewModel: ObservableObject {
                     try? await Task.sleep(nanoseconds: 100_000_000)
                 }
                 refreshQR()
+                if !pendingOpenURLs.isEmpty {
+                    let queued = pendingOpenURLs
+                    pendingOpenURLs.removeAll()
+                    dropFiles(queued)
+                }
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -604,6 +651,33 @@ struct LandingView: View {
 
             // Main Canvas
             VStack(alignment: .leading, spacing: 14) {
+                if let update = vm.updater.availableUpdate {
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .foregroundStyle(Color.green)
+                            .font(.title3)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("TwoWay v\(update.latestVersion) is available")
+                                .font(.subheadline.weight(.semibold))
+                            Text("A newer Mac release is ready on GitHub.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Dismiss") { vm.updater.dismissUpdate() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        Button("Download .dmg") { NSWorkspace.shared.open(update.downloadURL) }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+                            .controlSize(.small)
+                    }
+                    .padding(12)
+                    .background(Color.green.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
                 if let err = vm.errorMessage {
                     Text(err)
                         .foregroundStyle(.red)
@@ -644,6 +718,42 @@ struct LandingView: View {
 
     @ViewBuilder
     private var devicesTabBody: some View {
+        // Nearby Auto-Pair 6-Digit PIN Confirmation
+        if let pinReq = server.pendingPinPairing {
+            HStack(spacing: 14) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.title2)
+                    .foregroundStyle(Color.green)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(pinReq.deviceName) wants to pair")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Confirm this 6-digit code matches your Android screen:")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(pinReq.pinCode)
+                    .font(.system(size: 20, weight: .bold, design: .monospaced))
+                    .tracking(2)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.green.opacity(0.14))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                Button("Decline") { server.rejectPendingPinPairing() }
+                    .buttonStyle(.bordered)
+                Button("Confirm") { server.confirmPendingPinPairing() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+            }
+            .padding(14)
+            .background(Color.green.opacity(0.09))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Color.green.opacity(0.35), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+
         // Incoming Call HUD
         if let call = server.latestCall {
             HStack {
@@ -780,6 +890,77 @@ struct LandingView: View {
                             set: { vm.dropTargetedDeviceId = $0 ? phone.id : nil }
                         )
                     )
+                }
+
+                // Recent Phone Photos Strip
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("Recent Phone Photos", systemImage: "photo.on.rectangle.angled")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        if server.isLoadingRecentPhotos {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Button {
+                            server.requestRecentPhotos(limit: 12)
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    if server.recentPhotosPermissionRequired {
+                        Text("Allow Photo Access on your Android phone in TwoWay to browse recent camera photos here.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if server.recentPhotos.isEmpty {
+                        Text("Click Refresh to load your phone's latest camera photos. Click any photo to pull it to Downloads/TwoWay.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(server.recentPhotos) { item in
+                                    Button {
+                                        server.pullRecentPhoto(id: item.id)
+                                    } label: {
+                                        ZStack(alignment: .bottomTrailing) {
+                                            if let data = Data(base64Encoded: item.thumbnailBase64),
+                                               let nsImage = NSImage(data: data) {
+                                                Image(nsImage: nsImage)
+                                                    .resizable()
+                                                    .aspectRatio(contentMode: .fill)
+                                                    .frame(width: 72, height: 72)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            } else {
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .fill(.quaternary)
+                                                    .frame(width: 72, height: 72)
+                                                    .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+                                            }
+                                            Image(systemName: "arrow.down.circle.fill")
+                                                .font(.caption)
+                                                .foregroundStyle(.white, Color.black.opacity(0.65))
+                                                .padding(4)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Pull \(item.fileName) to Downloads/TwoWay")
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(12)
+                .background(.quaternary.opacity(0.24))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .onAppear {
+                    if server.recentPhotos.isEmpty && !server.isLoadingRecentPhotos {
+                        server.requestRecentPhotos(limit: 12)
+                    }
                 }
 
                 let offlinePaired = server.pairedDevices.filter { server.connectedPhones[$0.id] == nil }
@@ -1095,6 +1276,25 @@ struct LandingView: View {
                     get: { vm.launchAtLogin },
                     set: { vm.setLaunchAtLogin($0) }
                 ))
+                Toggle("Phone Battery Alerts (<= 15% & 100%)", isOn: Binding(
+                    get: { vm.server.batteryAlertsEnabled },
+                    set: { vm.server.batteryAlertsEnabled = $0 }
+                ))
+                HStack {
+                    Text("App Updates")
+                        .font(.subheadline)
+                    Spacer()
+                    if let msg = vm.updater.statusMessage {
+                        Text(msg)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button(vm.updater.isChecking ? "Checking..." : "Check Now") {
+                        vm.updater.checkForUpdates(manual: true)
+                    }
+                    .disabled(vm.updater.isChecking)
+                    .controlSize(.small)
+                }
                 HStack {
                     Text("Incoming Files Folder")
                         .font(.subheadline)
@@ -1127,6 +1327,13 @@ struct LandingView: View {
                 Text("• Identity SHA-256: \(vm.fingerprint.prefix(24))...")
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
+                let ips = PairingQR.allReachableIPv4s()
+                if !ips.isEmpty {
+                    Text("• Reachable IPs (Wi-Fi / Hotspot / Tailscale): \(ips.map { "\($0.interface): \($0.ip)" }.joined(separator: ", "))")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -42,6 +42,10 @@ public enum WirePayload: Codable, Sendable {
     case error(ErrorPayload)
     case findPhone(FindPhonePayload)
     case openUrl(OpenUrlPayload)
+    case pinPrompt(PinPromptPayload)
+    case recentPhotosRequest(RecentPhotosRequestPayload)
+    case recentPhotosResponse(RecentPhotosResponsePayload)
+    case pullPhotoRequest(PullPhotoRequestPayload)
 }
 
 public struct PingPayload: Codable, Sendable {
@@ -415,5 +419,62 @@ public struct OpenUrlPayload: Codable, Sendable {
     public let url: String
     public init(url: String) {
         self.url = url
+    }
+}
+
+public struct PinPromptPayload: Codable, Sendable {
+    public let pinCode: String
+    public let hostName: String
+    public init(pinCode: String, hostName: String) {
+        self.pinCode = pinCode
+        self.hostName = hostName
+    }
+}
+
+public struct RecentPhotosRequestPayload: Codable, Sendable {
+    public let limit: Int
+    public init(limit: Int = 12) {
+        self.limit = limit
+    }
+}
+
+public struct RecentPhotoItem: Codable, Sendable, Identifiable {
+    public let id: String
+    public let fileName: String
+    public let mimeType: String
+    public let fileSize: UInt64
+    public let dateTakenMs: Int64
+    public let thumbnailBase64: String
+
+    public init(
+        id: String,
+        fileName: String,
+        mimeType: String,
+        fileSize: UInt64,
+        dateTakenMs: Int64,
+        thumbnailBase64: String
+    ) {
+        self.id = id
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.fileSize = fileSize
+        self.dateTakenMs = dateTakenMs
+        self.thumbnailBase64 = thumbnailBase64
+    }
+}
+
+public struct RecentPhotosResponsePayload: Codable, Sendable {
+    public let photos: [RecentPhotoItem]
+    public let permissionRequired: Bool
+    public init(photos: [RecentPhotoItem], permissionRequired: Bool = false) {
+        self.photos = photos
+        self.permissionRequired = permissionRequired
+    }
+}
+
+public struct PullPhotoRequestPayload: Codable, Sendable {
+    public let photoId: String
+    public init(photoId: String) {
+        self.photoId = photoId
     }
 }
