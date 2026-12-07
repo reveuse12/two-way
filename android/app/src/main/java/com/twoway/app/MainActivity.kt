@@ -15,7 +15,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -28,7 +30,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -60,6 +67,30 @@ private val TwoWayLightColors = lightColorScheme(
     surfaceContainerHighest = Color(0xFFCBD5E1),
     outline = Color(0xFFE2E8F0),
     outlineVariant = Color(0xFFF1F5F9)
+)
+
+private val TwoWayDarkColors = darkColorScheme(
+    primary = Color(0xFF34D399),
+    onPrimary = Color(0xFF062E22),
+    primaryContainer = Color(0xFF064E3B),
+    onPrimaryContainer = Color(0xFFD1FAE5),
+    secondary = Color(0xFF94A3B8),
+    onSecondary = Color(0xFF0F172A),
+    secondaryContainer = Color(0xFF1E293B),
+    onSecondaryContainer = Color(0xFFF8FAFC),
+    background = Color(0xFF0B1120),
+    onBackground = Color(0xFFF8FAFC),
+    surface = Color(0xFF0F172A),
+    onSurface = Color(0xFFF8FAFC),
+    surfaceVariant = Color(0xFF1E293B),
+    onSurfaceVariant = Color(0xFF94A3B8),
+    surfaceContainerLowest = Color(0xFF0B1120),
+    surfaceContainerLow = Color(0xFF111827),
+    surfaceContainer = Color(0xFF1E293B),
+    surfaceContainerHigh = Color(0xFF334155),
+    surfaceContainerHighest = Color(0xFF475569),
+    outline = Color(0xFF334155),
+    outlineVariant = Color(0xFF1E293B)
 )
 
 class MainActivity : ComponentActivity() {
@@ -155,7 +186,8 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            MaterialTheme(colorScheme = TwoWayLightColors) {
+            val colors = if (isSystemInDarkTheme()) TwoWayDarkColors else TwoWayLightColors
+            MaterialTheme(colorScheme = colors) {
                 TwoWayLandingPage(
                     logs = logsState,
                     transfers = transfersState,
@@ -350,36 +382,66 @@ fun TwoWayLandingPage(
 ) {
     var showPasteUri by remember { mutableStateOf(false) }
     var pairUri by remember { mutableStateOf("") }
-    var selectedTab by remember { mutableStateOf(0) } // 0 = Home, 1 = Activity
-    var setupExpanded by remember(hasNotificationAccess, hasPostNotifications) {
-        mutableStateOf(!hasNotificationAccess || !hasPostNotifications)
-    }
+    var selectedTab by remember { mutableStateOf(0) } // 0 = Home, 1 = Modules, 2 = History
+    val emerald = Color(0xFF10B981)
 
-    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        bottomBar = {
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surface,
+                tonalElevation = 0.dp
+            ) {
+                listOf("Home", "Modules", if (logs.isEmpty()) "History" else "History (${logs.size})").forEachIndexed { idx, label ->
+                    NavigationBarItem(
+                        selected = selectedTab == idx,
+                        onClick = { selectedTab = idx },
+                        icon = {
+                            Text(
+                                when (idx) {
+                                    0 -> "⌂"
+                                    1 -> "⚙"
+                                    else -> "◷"
+                                },
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                        },
+                        label = { Text(label, maxLines = 1) }
+                    )
+                }
+            }
+        }
+    ) { innerPadding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 16.dp),
+                .padding(innerPadding)
+                .padding(horizontal = 20.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Header + Live Connection Pill
+            // Compact Brand Header + Live Connection Pill
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
-                    Text(
-                        "TwoWay",
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        "Android ↔ MacBook",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    TwoWayBrandMark(modifier = Modifier.size(32.dp))
+                    Column {
+                        Text(
+                            "TwoWay",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "Android ↔ MacBook",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
 
                 val pillLabel = when {
@@ -389,8 +451,8 @@ fun TwoWayLandingPage(
                 }
                 Surface(
                     shape = RoundedCornerShape(50),
-                    color = if (isPaired) Color(0xFFECFDF5) else Color(0xFFF1F5F9),
-                    border = BorderStroke(1.dp, if (isPaired) Color(0xFFA7F3D0) else Color(0xFFE2E8F0))
+                    color = if (isPaired) emerald.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, if (isPaired) emerald.copy(alpha = 0.4f) else MaterialTheme.colorScheme.outline)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -403,7 +465,7 @@ fun TwoWayLandingPage(
                                 .clip(CircleShape)
                                 .background(
                                     when {
-                                        isPaired -> Color(0xFF10B981)
+                                        isPaired -> emerald
                                         pairedHost.isNotEmpty() -> Color(0xFFF59E0B)
                                         else -> Color(0xFF94A3B8)
                                     }
@@ -412,46 +474,13 @@ fun TwoWayLandingPage(
                         Text(
                             pillLabel,
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (isPaired) Color(0xFF065F46) else Color(0xFF475569)
+                            color = if (isPaired) emerald else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
             }
 
-            // Clean 2-Tab Bar (Home / Activity)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFFF1F5F9))
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                listOf("Home", "History (${logs.size})").forEachIndexed { idx, title ->
-                    val active = selectedTab == idx
-                    Surface(
-                        onClick = { selectedTab = idx },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(9.dp),
-                        color = if (active) Color(0xFFFFFFFF) else Color.Transparent,
-                        shadowElevation = if (active) 1.dp else 0.dp
-                    ) {
-                        Box(
-                            modifier = Modifier.padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                title,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (active) Color(0xFF0F172A) else Color(0xFF64748B)
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (selectedTab == 1) {
+            if (selectedTab == 2) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -467,8 +496,8 @@ fun TwoWayLandingPage(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0xFFF8FAFC))
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -485,8 +514,8 @@ fun TwoWayLandingPage(
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp),
-                            color = Color(0xFFFFFFFF),
-                            border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                         ) {
                             Text(
                                 line,
@@ -499,298 +528,307 @@ fun TwoWayLandingPage(
                 return@Column
             }
 
+            if (selectedTab == 1) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // Permissions & Background Service Card
+                    OutlinedCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                if (hasNotificationAccess && hasPostNotifications) "✓ Permissions Ready" else "Setup Required",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            SetupRow("Notification Access", hasNotificationAccess, onOpenNotificationAccess)
+                            SetupRow("Show Alerts", hasPostNotifications, onRequestPostNotifications)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = onOpenBatterySettings,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) { Text("Battery Unrestricted", style = MaterialTheme.typography.labelMedium) }
+                                OutlinedButton(
+                                    onClick = onStartService,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) { Text("Start Background", style = MaterialTheme.typography.labelMedium) }
+                            }
+                        }
+                    }
+
+                    // Sync Modules & App Filter Card
+                    val ctx = LocalContext.current
+                    var notifEnabled by remember { mutableStateOf(NotificationFilterStore.isNotificationsEnabled(ctx)) }
+                    var clipEnabled by remember { mutableStateOf(NotificationFilterStore.isClipboardEnabled(ctx)) }
+                    var mediaEnabled by remember { mutableStateOf(NotificationFilterStore.isMediaBatteryEnabled(ctx)) }
+                    var showFilter by remember { mutableStateOf(false) }
+                    var seenApps by remember(showFilter) { mutableStateOf(NotificationFilterStore.getSeenApps(ctx)) }
+
+                    OutlinedCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "Sync Modules",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            ModuleToggleRow("Notification Mirroring", notifEnabled) {
+                                notifEnabled = it
+                                NotificationFilterStore.setNotificationsEnabled(ctx, it)
+                            }
+                            ModuleToggleRow("Clipboard Sync", clipEnabled) {
+                                clipEnabled = it
+                                NotificationFilterStore.setClipboardEnabled(ctx, it)
+                            }
+                            ModuleToggleRow("Media & Battery Status", mediaEnabled) {
+                                mediaEnabled = it
+                                NotificationFilterStore.setMediaBatteryEnabled(ctx, it)
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline, modifier = Modifier.padding(vertical = 4.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "App Filter (${seenApps.size} apps)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                TextButton(
+                                    onClick = {
+                                        showFilter = !showFilter
+                                        if (showFilter) seenApps = NotificationFilterStore.getSeenApps(ctx)
+                                    },
+                                    contentPadding = PaddingValues(0.dp)
+                                ) {
+                                    Text(if (showFilter) "Hide" else "Manage")
+                                }
+                            }
+                            if (showFilter) {
+                                if (seenApps.isEmpty()) {
+                                    Text(
+                                        "Apps will appear here automatically once they post a notification.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    seenApps.forEach { (pkg, label) ->
+                                        var enabled by remember(pkg) { mutableStateOf(!NotificationFilterStore.isMuted(ctx, pkg)) }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                            Switch(
+                                                checked = enabled,
+                                                onCheckedChange = { checked ->
+                                                    enabled = checked
+                                                    NotificationFilterStore.setMuted(ctx, pkg, !checked)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return@Column
+            }
+
+            // HOME TAB (selectedTab == 0)
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-            // Permissions Setup Card (auto-collapses once Notification & Alerts are granted)
-            OutlinedCard(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFFF8FAFC)),
-                border = BorderStroke(1.dp, Color(0xFFE2E8F0))
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            if (hasNotificationAccess && hasPostNotifications) "✓ Permissions Ready" else "Setup Required",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        TextButton(onClick = { setupExpanded = !setupExpanded }, contentPadding = PaddingValues(0.dp)) {
-                            Text(if (setupExpanded) "Hide" else "Manage")
-                        }
-                    }
-
-                    if (setupExpanded) {
-                        SetupRow("Notification Access", hasNotificationAccess, onOpenNotificationAccess)
-                        SetupRow("Show Alerts", hasPostNotifications, onRequestPostNotifications)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = onOpenBatterySettings,
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp)
-                            ) { Text("Battery Unrestricted", style = MaterialTheme.typography.labelMedium) }
-                            OutlinedButton(
-                                onClick = onStartService,
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp)
-                            ) { Text("Start Background", style = MaterialTheme.typography.labelMedium) }
-                        }
-                    }
-                }
-            }
-
-            // Pairing / Connection Card
-            OutlinedCard(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFFFFFFFF)),
-                border = BorderStroke(1.dp, Color(0xFFE2E8F0))
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (pairedHost.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    if (isPaired) "Connected MacBook" else "Previously Paired MacBook",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (isPaired) Color(0xFF059669) else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    pairedMacName.ifBlank { "MacBook" },
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    if (isPaired) pairedHost else "$pairedHost • Offline (auto-connects on same Wi-Fi)",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                if (!isPaired) {
-                                    TextButton(onClick = onReconnect) {
-                                        Text("Reconnect")
-                                    }
-                                }
-                                TextButton(onClick = onDisconnect) {
-                                    Text("Forget", color = Color(0xFFDC2626))
-                                }
-                            }
-                        }
-                    }
-
-                    if (!isPaired) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = onScanQr,
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text("Scan Mac QR Code")
-                            }
-                            OutlinedButton(
-                                onClick = { showPasteUri = !showPasteUri },
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text(if (showPasteUri) "Hide" else "Paste URI")
-                            }
-                        }
-
-                        if (showPasteUri) {
-                            OutlinedTextField(
-                                value = pairUri,
-                                onValueChange = { pairUri = it },
-                                label = { Text("twoway://pair?...") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp)
-                            )
-                            Button(
-                                onClick = { onConnectMac(pairUri) },
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text("Connect")
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Quick Actions
-            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedButton(
-                        onClick = onPickAndSendPhotos,
-                        modifier = Modifier.weight(1f).height(48.dp),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Send Photos")
-                    }
-                    OutlinedButton(
-                        onClick = onPickAndSendFile,
-                        modifier = Modifier.weight(1f).height(48.dp),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Send Files")
-                    }
-                }
-                OutlinedButton(
-                    onClick = onTestTrampoline,
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Sync Clipboard")
-                }
-            }
-
-            if (transfers.isNotEmpty()) {
-                val transferCtx = LocalContext.current
+                // Hero MacBook Card
                 OutlinedCard(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFFF8FAFC)),
-                    border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                 ) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            "File Transfers (${transfers.size})",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        transfers.forEach { t ->
-                            val frac = if (t.totalBytes > 0) {
-                                (t.bytesTransferred.toFloat() / t.totalBytes.toFloat()).coerceIn(0f, 1f)
-                            } else {
-                                if (t.isDone) 1f else 0f
-                            }
-                            val pct = (frac * 100f).toInt().coerceIn(0, 100)
-                            val sentStr = Formatter.formatShortFileSize(transferCtx, t.bytesTransferred)
-                            val totalStr = Formatter.formatShortFileSize(transferCtx, t.totalBytes)
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (pairedHost.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        "${t.direction}: ${t.fileName}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.Medium,
-                                        modifier = Modifier.weight(1f),
-                                        maxLines = 1
-                                    )
-                                    Text(
-                                        if (t.isDone) t.statusText else "$pct% • $sentStr/$totalStr",
+                                        if (isPaired) "Connected MacBook" else "Previously Paired MacBook",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (t.isError) Color(0xFFDC2626) else MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = if (isPaired) emerald else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                    if (!t.isDone) {
-                                        TextButton(
-                                            onClick = { ConnectionHub.activeClient?.cancelTransfer(t.transferId) },
-                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
-                                        ) {
-                                            Text("✕", style = MaterialTheme.typography.labelSmall)
-                                        }
+                                    Text(
+                                        pairedMacName.ifBlank { "MacBook" },
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        if (isPaired) "$pairedHost • TLS 1.3" else "$pairedHost • Offline (auto-connects on same Wi-Fi)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (!isPaired) {
+                                        TextButton(onClick = onReconnect) { Text("Reconnect") }
+                                    }
+                                    TextButton(onClick = onDisconnect) {
+                                        Text("Forget", color = Color(0xFFDC2626))
                                     }
                                 }
-                                LinearProgressIndicator(
-                                    progress = { frac },
-                                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
+                            }
+                        }
+
+                        if (!isPaired) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = onScanQr,
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("Scan Mac QR Code")
+                                }
+                                OutlinedButton(
+                                    onClick = { showPasteUri = !showPasteUri },
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text(if (showPasteUri) "Hide" else "Paste URI")
+                                }
+                            }
+
+                            if (showPasteUri) {
+                                OutlinedTextField(
+                                    value = pairUri,
+                                    onValueChange = { pairUri = it },
+                                    label = { Text("twoway://pair?...") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(10.dp)
                                 )
+                                Button(
+                                    onClick = { onConnectMac(pairUri) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("Connect")
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            // Sync Modules Card
-            val ctx = LocalContext.current
-            var notifEnabled by remember { mutableStateOf(NotificationFilterStore.isNotificationsEnabled(ctx)) }
-            var clipEnabled by remember { mutableStateOf(NotificationFilterStore.isClipboardEnabled(ctx)) }
-            var mediaEnabled by remember { mutableStateOf(NotificationFilterStore.isMediaBatteryEnabled(ctx)) }
-            var showFilter by remember { mutableStateOf(false) }
-            var seenApps by remember(showFilter) { mutableStateOf(NotificationFilterStore.getSeenApps(ctx)) }
-
-            OutlinedCard(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.outlinedCardColors(containerColor = Color(0xFFF8FAFC)),
-                border = BorderStroke(1.dp, Color(0xFFE2E8F0))
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        "Sync Modules",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    ModuleToggleRow("Notification Mirroring", notifEnabled) {
-                        notifEnabled = it
-                        NotificationFilterStore.setNotificationsEnabled(ctx, it)
-                    }
-                    ModuleToggleRow("Clipboard Sync", clipEnabled) {
-                        clipEnabled = it
-                        NotificationFilterStore.setClipboardEnabled(ctx, it)
-                    }
-                    ModuleToggleRow("Media & Battery Status", mediaEnabled) {
-                        mediaEnabled = it
-                        NotificationFilterStore.setMediaBatteryEnabled(ctx, it)
-                    }
-                    HorizontalDivider(color = Color(0xFFE2E8F0), modifier = Modifier.padding(vertical = 4.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "App Filter (${seenApps.size} apps)",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium
+                // 2x2 Bento Quick Actions
+                Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        BentoHomeTile(
+                            title = "Send Photos",
+                            subtitle = "Multi-select gallery",
+                            accent = emerald,
+                            onClick = onPickAndSendPhotos,
+                            modifier = Modifier.weight(1f)
                         )
-                        TextButton(
-                            onClick = {
-                                showFilter = !showFilter
-                                if (showFilter) seenApps = NotificationFilterStore.getSeenApps(ctx)
-                            },
-                            contentPadding = PaddingValues(0.dp)
-                        ) {
-                            Text(if (showFilter) "Hide" else "Manage")
-                        }
+                        BentoHomeTile(
+                            title = "Send Files",
+                            subtitle = "Any document",
+                            accent = MaterialTheme.colorScheme.onSurface,
+                            onClick = onPickAndSendFile,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
-                    if (showFilter) {
-                        if (seenApps.isEmpty()) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        BentoHomeTile(
+                            title = "Sync Clipboard",
+                            subtitle = "Text & images",
+                            accent = MaterialTheme.colorScheme.onSurface,
+                            onClick = onTestTrampoline,
+                            modifier = Modifier.weight(1f)
+                        )
+                        val permsOk = hasNotificationAccess && hasPostNotifications
+                        BentoHomeTile(
+                            title = "Permissions",
+                            subtitle = if (permsOk) "All ready" else "Setup needed",
+                            accent = if (permsOk) emerald else Color(0xFFF59E0B),
+                            onClick = { selectedTab = 1 },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                // File Transfers Card
+                if (transfers.isNotEmpty()) {
+                    val transferCtx = LocalContext.current
+                    OutlinedCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
-                                "Apps will appear here automatically once they post a notification.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                "File Transfers (${transfers.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
                             )
-                        } else {
-                            seenApps.forEach { (pkg, label) ->
-                                var enabled by remember(pkg) { mutableStateOf(!NotificationFilterStore.isMuted(ctx, pkg)) }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-                                    Switch(
-                                        checked = enabled,
-                                        onCheckedChange = { checked ->
-                                            enabled = checked
-                                            NotificationFilterStore.setMuted(ctx, pkg, !checked)
+                            transfers.forEach { t ->
+                                val frac = if (t.totalBytes > 0) {
+                                    (t.bytesTransferred.toFloat() / t.totalBytes.toFloat()).coerceIn(0f, 1f)
+                                } else {
+                                    if (t.isDone) 1f else 0f
+                                }
+                                val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                                val sentStr = Formatter.formatShortFileSize(transferCtx, t.bytesTransferred)
+                                val totalStr = Formatter.formatShortFileSize(transferCtx, t.totalBytes)
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "${t.direction}: ${t.fileName}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1
+                                        )
+                                        Text(
+                                            if (t.isDone) t.statusText else "$pct% • $sentStr/$totalStr",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (t.isError) Color(0xFFDC2626) else MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        if (!t.isDone) {
+                                            TextButton(
+                                                onClick = { ConnectionHub.activeClient?.cancelTransfer(t.transferId) },
+                                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                            ) {
+                                                Text("✕", style = MaterialTheme.typography.labelSmall)
+                                            }
                                         }
+                                    }
+                                    LinearProgressIndicator(
+                                        progress = { frac },
+                                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
                                     )
                                 }
                             }
@@ -798,8 +836,74 @@ fun TwoWayLandingPage(
                     }
                 }
             }
-            }
         }
+    }
+}
+
+@Composable
+private fun BentoHomeTile(
+    title: String,
+    subtitle: String,
+    accent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = accent
+            )
+        }
+    }
+}
+
+@Composable
+private fun TwoWayBrandMark(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        drawRoundRect(
+            brush = Brush.linearGradient(listOf(Color(0xFF0F172A), Color(0xFF112233))),
+            cornerRadius = CornerRadius(w * 0.24f, h * 0.24f)
+        )
+        val strokeW = w * 0.065f
+        drawRoundRect(
+            color = Color(0xFFF8FAFC),
+            topLeft = Offset(w * 0.22f, h * 0.27f),
+            size = Size(w * 0.22f, h * 0.46f),
+            cornerRadius = CornerRadius(w * 0.06f, h * 0.06f),
+            style = Stroke(width = strokeW)
+        )
+        drawRoundRect(
+            brush = Brush.linearGradient(listOf(Color(0xFF34D399), Color(0xFF06B6D4))),
+            topLeft = Offset(w * 0.52f, h * 0.27f),
+            size = Size(w * 0.26f, h * 0.46f),
+            cornerRadius = CornerRadius(w * 0.06f, h * 0.06f),
+            style = Stroke(width = strokeW)
+        )
+        drawRoundRect(
+            color = Color(0xFF34D399),
+            topLeft = Offset(w * 0.37f, h * 0.46f),
+            size = Size(w * 0.25f, h * 0.08f),
+            cornerRadius = CornerRadius(h * 0.04f, h * 0.04f)
+        )
     }
 }
 
@@ -825,7 +929,7 @@ private fun SetupRow(title: String, enabled: Boolean, onClick: () -> Unit) {
         Text(
             if (enabled) "✓ $title" else "• $title",
             style = MaterialTheme.typography.bodyMedium,
-            color = if (enabled) Color(0xFF065F46) else Color(0xFF0F172A)
+            color = if (enabled) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurface
         )
         if (!enabled) {
             TextButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {

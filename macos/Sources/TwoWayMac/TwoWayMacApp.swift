@@ -8,10 +8,92 @@ import UniformTypeIdentifiers
 
 enum MacTab: String, CaseIterable, Identifiable {
     case devices = "Devices"
-    case notifications = "Notifications"
+    case notifications = "Inbox"
     case history = "History"
     case settings = "Settings"
     var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .devices: return "macbook.and.iphone"
+        case .notifications: return "tray.fill"
+        case .history: return "clock.arrow.circlepath"
+        case .settings: return "gearshape"
+        }
+    }
+}
+
+@MainActor
+private func makeMenuBarIcon(connected: Bool) -> NSImage {
+    let size = NSSize(width: 18, height: 18)
+    let img = NSImage(size: size, flipped: false) { _ in
+        let leftPath = NSBezierPath(roundedRect: NSRect(x: 2.0, y: 3.5, width: 5.5, height: 11.0), xRadius: 1.8, yRadius: 1.8)
+        leftPath.lineWidth = 1.6
+        NSColor.black.setStroke()
+        leftPath.stroke()
+
+        let rightPath = NSBezierPath(roundedRect: NSRect(x: 10.5, y: 3.5, width: 5.5, height: 11.0), xRadius: 1.8, yRadius: 1.8)
+        rightPath.lineWidth = 1.6
+        rightPath.stroke()
+
+        let bridge = NSBezierPath(roundedRect: NSRect(x: 6.2, y: 8.1, width: 5.6, height: 1.8), xRadius: 0.9, yRadius: 0.9)
+        NSColor.black.setFill()
+        bridge.fill()
+
+        if connected {
+            let dot = NSBezierPath(ovalIn: NSRect(x: 13.5, y: 13.5, width: 3.5, height: 3.5))
+            dot.fill()
+        }
+        return true
+    }
+    img.isTemplate = true
+    return img
+}
+
+private struct TwoWayBrandMark: View {
+    var size: CGFloat = 28
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color(red: 0.059, green: 0.090, blue: 0.165), Color(red: 0.067, green: 0.133, blue: 0.200)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                .stroke(Color.white.opacity(0.16), lineWidth: 1)
+            Canvas { ctx, sz in
+                let w = sz.width
+                let h = sz.height
+                let lw = w * 0.065
+                let leftRect = CGRect(x: w * 0.23, y: h * 0.27, width: w * 0.22, height: h * 0.46)
+                let rightRect = CGRect(x: w * 0.51, y: h * 0.27, width: w * 0.26, height: h * 0.46)
+                ctx.stroke(
+                    Path(roundedRect: leftRect, cornerRadius: w * 0.06),
+                    with: .color(.white.opacity(0.95)),
+                    lineWidth: lw
+                )
+                ctx.stroke(
+                    Path(roundedRect: rightRect, cornerRadius: w * 0.06),
+                    with: .linearGradient(
+                        Gradient(colors: [Color(red: 0.204, green: 0.827, blue: 0.600), Color(red: 0.024, green: 0.714, blue: 0.831)]),
+                        startPoint: CGPoint(x: w * 0.5, y: h * 0.25),
+                        endPoint: CGPoint(x: w * 0.78, y: h * 0.75)
+                    ),
+                    lineWidth: lw
+                )
+                let bridge = CGRect(x: w * 0.37, y: h * 0.46, width: w * 0.25, height: h * 0.08)
+                ctx.fill(
+                    Path(roundedRect: bridge, cornerRadius: h * 0.04),
+                    with: .color(Color(red: 0.204, green: 0.827, blue: 0.600))
+                )
+            }
+        }
+        .frame(width: size, height: size)
+    }
 }
 
 @main
@@ -22,14 +104,12 @@ struct TwoWayMacApp: App {
     var body: some Scene {
         WindowGroup("TwoWay", id: "main") {
             LandingView(vm: viewModel, server: viewModel.server, notifications: viewModel.server.notificationManager)
-                .frame(minWidth: 580, minHeight: 620)
+                .frame(minWidth: 700, minHeight: 580)
                 .onAppear {
                     viewModel.startIfNeeded()
                 }
         }
-        MenuBarExtra("TwoWay", systemImage: viewModel.server.connectedPhones.isEmpty
-                     ? "arrow.left.arrow.right.circle"
-                     : "arrow.left.arrow.right.circle.fill") {
+        MenuBarExtra {
             MenuBarPopoverView(
                 vm: viewModel,
                 server: viewModel.server,
@@ -38,6 +118,8 @@ struct TwoWayMacApp: App {
                     openWindow(id: "main")
                 }
             )
+        } label: {
+            Image(nsImage: makeMenuBarIcon(connected: !viewModel.server.connectedPhones.isEmpty))
         }
         .menuBarExtraStyle(.window)
     }
@@ -212,7 +294,8 @@ private struct MenuBarPopoverView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
+            HStack(spacing: 10) {
+                TwoWayBrandMark(size: 26)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("TwoWay")
                         .font(.headline)
@@ -397,80 +480,156 @@ struct LandingView: View {
     @ObservedObject var notifications: MacNotificationManager
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Header
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("TwoWay")
-                        .font(.title.bold())
-                    Text("MacBook ↔ Android • Local TLS 1.3")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        HStack(spacing: 0) {
+            // Left Translucent Sidebar
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 10) {
+                    TwoWayBrandMark(size: 30)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("TwoWay")
+                            .font(.headline)
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(!server.connectedPhones.isEmpty ? Color.green : (server.isListening ? Color.orange : Color.red))
+                                .frame(width: 6, height: 6)
+                            Text(!server.connectedPhones.isEmpty
+                                 ? "\(server.connectedPhones.count) Connected"
+                                 : (server.isListening ? "Ready" : "Offline"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
+                .padding(.horizontal, 6)
+
+                VStack(spacing: 4) {
+                    ForEach(MacTab.allCases) { tab in
+                        let isSelected = vm.selectedTab == tab
+                        Button {
+                            vm.selectedTab = tab
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: tab.systemImage)
+                                    .font(.caption)
+                                    .frame(width: 16)
+                                Text(tab.rawValue)
+                                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                                Spacer()
+                                if tab == .notifications && !server.notifications.isEmpty {
+                                    Text("\(server.notifications.count)")
+                                        .font(.caption2.monospacedDigit())
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1)
+                                        .background(Color.green.opacity(0.18))
+                                        .foregroundStyle(Color.green)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(isSelected ? Color.green.opacity(0.14) : Color.clear)
+                            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
                 Spacer()
 
-                Button(vm.showPairingQR ? "Hide QR" : "Pair Device") {
+                if let media = server.latestMedia, !media.title.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("NOW PLAYING")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Circle()
+                                .fill(media.isPlaying ? Color.green : Color.secondary)
+                                .frame(width: 5, height: 5)
+                        }
+                        Text(media.title)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        if !media.artist.isEmpty {
+                            Text(media.artist)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        HStack(spacing: 12) {
+                            Button { server.sendMediaCommand(.previous) } label: {
+                                Image(systemName: "backward.fill").font(.caption2)
+                            }
+                            .buttonStyle(.borderless)
+                            Button { server.sendMediaCommand(media.isPlaying ? .pause : .play) } label: {
+                                Image(systemName: media.isPlaying ? "pause.fill" : "play.fill").font(.caption)
+                            }
+                            .buttonStyle(.borderless)
+                            Button { server.sendMediaCommand(.next) } label: {
+                                Image(systemName: "forward.fill").font(.caption2)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(10)
+                    .background(.quaternary.opacity(0.4))
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                Button {
                     vm.showPairingQR.toggle()
                     if vm.showPairingQR { vm.refreshQR() }
+                    vm.selectedTab = .devices
+                } label: {
+                    Label(vm.showPairingQR ? "Hide Pair QR" : "Pair Device", systemImage: "qrcode")
+                        .font(.caption.weight(.medium))
+                        .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
+            }
+            .padding(14)
+            .frame(width: 192)
+            .frame(maxHeight: .infinity)
+            .background(.ultraThinMaterial)
 
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(!server.connectedPhones.isEmpty ? Color.green : (server.isListening ? Color.orange : Color.red))
-                        .frame(width: 8, height: 8)
-                    Text(!server.connectedPhones.isEmpty
-                         ? "\(server.connectedPhones.count) Connected"
-                         : (server.isListening ? "Ready" : "Offline"))
-                        .font(.caption.weight(.medium))
+            Divider()
+
+            // Main Canvas
+            VStack(alignment: .leading, spacing: 14) {
+                if let err = vm.errorMessage {
+                    Text(err)
+                        .foregroundStyle(.red)
+                        .font(.caption)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(.quaternary.opacity(0.6))
-                .clipShape(Capsule())
-            }
 
-            // Segmented Tabs
-            Picker("Section", selection: $vm.selectedTab) {
-                Text("Devices").tag(MacTab.devices)
-                Text(server.notifications.isEmpty ? "Notifications" : "Notifications (\(server.notifications.count))")
-                    .tag(MacTab.notifications)
-                Text(server.history.isEmpty ? "History" : "History (\(server.history.count))")
-                    .tag(MacTab.history)
-                Text("Settings").tag(MacTab.settings)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+                if !server.activeTransfers.isEmpty {
+                    FileTransfersBanner(
+                        transfers: server.activeTransfers,
+                        onCancel: { id in server.cancelTransfer(id: id) }
+                    )
+                }
 
-            if let err = vm.errorMessage {
-                Text(err)
-                    .foregroundStyle(.red)
-                    .font(.caption)
-            }
-
-            if !server.activeTransfers.isEmpty {
-                FileTransfersBanner(
-                    transfers: server.activeTransfers,
-                    onCancel: { id in server.cancelTransfer(id: id) }
-                )
-            }
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    switch vm.selectedTab {
-                    case .devices:
-                        devicesTabBody
-                    case .notifications:
-                        notificationsTabBody
-                    case .history:
-                        historyTabBody
-                    case .settings:
-                        settingsTabBody
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        switch vm.selectedTab {
+                        case .devices:
+                            devicesTabBody
+                        case .notifications:
+                            notificationsTabBody
+                        case .history:
+                            historyTabBody
+                        case .settings:
+                            settingsTabBody
+                        }
                     }
                 }
             }
+            .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(20)
     }
 
     @ViewBuilder
@@ -932,21 +1091,35 @@ private struct ConnectedPhoneCard: View {
     @Binding var isDropTargeted: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Image(systemName: "iphone")
-                    .font(.title3)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.green.opacity(0.14))
+                    Text(String(phone.deviceName.prefix(2)).uppercased())
+                        .font(.caption.bold())
+                        .foregroundStyle(Color.green)
+                }
+                .frame(width: 38, height: 38)
+
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(phone.deviceName)
                             .font(.subheadline.bold())
+                        Text("TLS 1.3")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.16))
+                            .foregroundStyle(Color.green)
+                            .clipShape(Capsule())
                         if isSelected {
                             Text("Active")
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.green.opacity(0.18))
-                                .foregroundStyle(Color.green)
+                                .background(Color.accentColor.opacity(0.15))
+                                .foregroundStyle(Color.accentColor)
                                 .clipShape(Capsule())
                         }
                     }
@@ -969,33 +1142,73 @@ private struct ConnectedPhoneCard: View {
                     .buttonStyle(.bordered)
             }
 
-            HStack(spacing: 8) {
-                Button("Send Files...", action: onSendFile)
-                    .buttonStyle(.borderedProminent)
-                Button("Send Clipboard", action: onSyncClipboard)
-                    .buttonStyle(.bordered)
-                Button("Ring Phone", action: onRingPhone)
-                    .buttonStyle(.bordered)
-                Button("Open Link", action: onSendLink)
-                    .buttonStyle(.bordered)
+            // 4-up Bento Quick Actions
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
+                BentoActionTile(icon: "arrow.up.doc.fill", title: "Send Files", subtitle: "Files & folders", highlighted: true, action: onSendFile)
+                BentoActionTile(icon: "doc.on.clipboard", title: "Clipboard", subtitle: "Text & images", highlighted: false, action: onSyncClipboard)
+                BentoActionTile(icon: "bell.badge.waveform", title: "Find Phone", subtitle: "Ring 8s", highlighted: false, action: onRingPhone)
+                BentoActionTile(icon: "arrow.up.right.square", title: "Open Link", subtitle: "From clipboard", highlighted: false, action: onSendLink)
             }
 
-            Text(isDropTargeted ? "Drop files to send to \(phone.deviceName)" : "Tip: Drag & drop files here to send wirelessly")
-                .font(.caption2)
-                .foregroundStyle(isDropTargeted ? Color.green : .secondary)
+            HStack(spacing: 6) {
+                Image(systemName: "tray.and.arrow.down")
+                    .font(.caption2)
+                Text(isDropTargeted ? "Drop files or folders to send to \(phone.deviceName)" : "Drag & drop files or folders here to send wirelessly")
+                    .font(.caption2)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .background(isDropTargeted ? Color.green.opacity(0.15) : Color.secondary.opacity(0.06))
+            .foregroundStyle(isDropTargeted ? Color.green : .secondary)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .padding(12)
-        .background(isDropTargeted ? Color.green.opacity(0.10) : Color.secondary.opacity(0.08))
+        .padding(14)
+        .background(isDropTargeted ? Color.green.opacity(0.08) : Color.secondary.opacity(0.06))
         .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(isDropTargeted ? Color.green : Color.clear, lineWidth: 1.5)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(isDropTargeted ? Color.green : Color.secondary.opacity(0.16), lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedFileProviders(providers) { url in
                 Task { @MainActor in onDropFile(url) }
             }
         }
+    }
+}
+
+private struct BentoActionTile: View {
+    let icon: String
+    let title: String
+    let subtitle: String
+    let highlighted: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.subheadline)
+                    .foregroundStyle(highlighted ? Color.green : Color.primary)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .padding(.horizontal, 6)
+            .background(highlighted ? Color.green.opacity(0.10) : Color.secondary.opacity(0.08))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(highlighted ? Color.green.opacity(0.30) : Color.secondary.opacity(0.14), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 }
 
