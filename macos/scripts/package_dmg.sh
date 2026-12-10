@@ -14,7 +14,8 @@ swift build -c release
 cp "$ROOT_DIR/.build/release/TwoWayMac" "$APP_BUNDLE/Contents/MacOS/TwoWayMac"
 cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
-cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
+BUILD_EPOCH_MS="$(date +%s)000"
+cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -39,8 +40,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'EOF'
     <array>
         <string>_twoway._tcp</string>
     </array>
-    <key>SUFeedURL</key>
-    <string>https://updates.twoway.app/appcast.xml</string>
+    <key>TwoWayBuildEpochMs</key>
+    <string>${BUILD_EPOCH_MS}</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>

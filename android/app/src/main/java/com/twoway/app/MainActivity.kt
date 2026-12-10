@@ -120,11 +120,11 @@ class MainActivity : ComponentActivity() {
     private val transfersState = mutableStateListOf<FileTransferStatus>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var mediaAndBatteryObserver: MediaAndBatteryObserver? = null
-    private var macDiscovery: MacDiscovery? = null
     private var hasNotifAccessState by mutableStateOf(false)
     private var hasPostNotifState by mutableStateOf(false)
     private var hasBatteryUnrestrictedState by mutableStateOf(false)
     private var isPairedState by mutableStateOf(false)
+    private var isAuthExpiredState by mutableStateOf(false)
     private var pairedHostState by mutableStateOf("")
     private var pairedMacNameState by mutableStateOf("")
     private var nearbyMacState by mutableStateOf<NearbyMac?>(null)
@@ -180,12 +180,18 @@ class MainActivity : ComponentActivity() {
                 when {
                     status == "PAIRED" -> {
                         isPairedState = true
+                        isAuthExpiredState = false
                         pendingPinCodeState = ""
                         pendingPinHostState = ""
                         observer.start()
                     }
                     status == "DISCONNECTED" -> {
                         isPairedState = false
+                        pendingPinCodeState = ""
+                    }
+                    status == "AUTH_EXPIRED" -> {
+                        isPairedState = false
+                        isAuthExpiredState = true
                         pendingPinCodeState = ""
                     }
                     status.startsWith("PAIRED_HOST:") -> {
@@ -256,6 +262,7 @@ class MainActivity : ComponentActivity() {
                     logs = logsState,
                     transfers = transfersState,
                     isPaired = isPairedState,
+                    isAuthExpired = isAuthExpiredState,
                     pairedHost = pairedHostState,
                     pairedMacName = pairedMacNameState,
                     hasNotificationAccess = hasNotifAccessState,
@@ -292,7 +299,8 @@ class MainActivity : ComponentActivity() {
                     },
                     onScanQr = { startQrScanner() },
                     onReconnect = {
-                        macDiscovery?.restart() ?: ensureDiscovery()
+                        MacDiscoveryHub.restart()
+                        ensureDiscovery()
                         PairedMacStore.load(this)?.let { saved ->
                             connectWithParams(saved, saveOnConnect = false)
                         } ?: addLog("No previously paired Mac found — scan QR code first")
@@ -369,14 +377,15 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onDisconnect = {
-                        macDiscovery?.stop()
-                        macDiscovery = null
+                        MacDiscoveryHub.stop()
                         PairedMacStore.clear(this)
                         ConnectionHub.activeClient?.close()
                         ConnectionHub.activeClient = null
                         isPairedState = false
+                        isAuthExpiredState = false
                         pairedHostState = ""
                         pairedMacNameState = ""
+                        nearbyMacState = null
                         addLog("Forgot paired MacBook")
                     },
                     onClearHistory = {
@@ -388,25 +397,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun ensureDiscovery() {
-        if (macDiscovery == null) {
-            val discovery = MacDiscovery(
-                context = applicationContext,
-                onDiscovered = { ip, port ->
-                    runOnUiThread {
-                        if (PairedMacStore.load(this) != null) {
-                            ConnectionHub.activeClient?.updateEndpoint(ip, port)
-                        }
-                    }
-                },
-                onMacFound = { mac ->
-                    runOnUiThread {
-                        nearbyMacState = mac
-                    }
-                }
-            )
-            discovery.start()
-            macDiscovery = discovery
+        MacDiscoveryHub.onNearbyMacChanged = { mac ->
+            runOnUiThread {
+                nearbyMacState = mac
+            }
         }
+        MacDiscoveryHub.latestNearbyMac?.let { nearbyMacState = it }
+        MacDiscoveryHub.ensureStarted(applicationContext)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -450,6 +447,7 @@ class MainActivity : ComponentActivity() {
         if (saveOnConnect) {
             PairedMacStore.save(this, params)
         }
+        isAuthExpiredState = false
         pairedHostState = "${params.ip}:${params.port}"
         ConnectionHub.activeClient?.close()
         val client = DualLaneClient(applicationContext, params) { msg ->
@@ -501,8 +499,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        macDiscovery?.stop()
-        macDiscovery = null
+        MacDiscoveryHub.onNearbyMacChanged = null
         mediaAndBatteryObserver?.stop()
         super.onDestroy()
     }
@@ -513,6 +510,7 @@ fun TwoWayLandingPage(
     logs: List<String>,
     transfers: List<FileTransferStatus>,
     isPaired: Boolean,
+    isAuthExpired: Boolean,
     pairedHost: String,
     pairedMacName: String,
     hasNotificationAccess: Boolean,
@@ -1051,9 +1049,13 @@ fun TwoWayLandingPage(
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Text(
-                                        if (isPaired) "Connected • Same Wi-Fi" else "Looking for your MacBook on Wi-Fi...",
+                                        when {
+                                            isPaired -> "Connected • Same Wi-Fi"
+                                            isAuthExpired -> "Pairing expired — tap Nearby Mac or Scan QR to re-pair"
+                                            else -> "Looking for your MacBook on Wi-Fi..."
+                                        },
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = if (isAuthExpired) Color(0xFFDC2626) else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {

@@ -155,3 +155,47 @@ class MacDiscovery(
         multicastLock = null
     }
 }
+
+/**
+ * Process-wide singleton coordinator so MainActivity and SyncForegroundService
+ * share one NSD browser and MulticastLock instead of running duplicate scans.
+ */
+object MacDiscoveryHub {
+    private var discovery: MacDiscovery? = null
+    @Volatile var latestNearbyMac: NearbyMac? = null
+        private set
+    @Volatile var onNearbyMacChanged: ((NearbyMac?) -> Unit)? = null
+
+    @Synchronized
+    fun ensureStarted(context: Context) {
+        if (discovery != null) return
+        val appCtx = context.applicationContext
+        val instance = MacDiscovery(
+            context = appCtx,
+            onMacFound = { mac ->
+                latestNearbyMac = mac
+                onNearbyMacChanged?.invoke(mac)
+            },
+            onDiscovered = { ip, port ->
+                if (PairedMacStore.load(appCtx) != null) {
+                    ConnectionHub.activeClient?.updateEndpoint(ip, port)
+                }
+            }
+        )
+        instance.start()
+        discovery = instance
+    }
+
+    @Synchronized
+    fun restart() {
+        discovery?.restart()
+    }
+
+    @Synchronized
+    fun stop() {
+        discovery?.stop()
+        discovery = null
+        latestNearbyMac = null
+        onNearbyMacChanged?.invoke(null)
+    }
+}

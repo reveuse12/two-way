@@ -114,12 +114,16 @@ public struct MacUpdateInfo: Sendable, Equatable {
     public let downloadURL: URL
     public let releaseURL: URL
     public let notes: String
+    public let publishedAt: String
 
-    public init(latestVersion: String, downloadURL: URL, releaseURL: URL, notes: String) {
+    public var updateKey: String { "\(latestVersion)_\(publishedAt)" }
+
+    public init(latestVersion: String, downloadURL: URL, releaseURL: URL, notes: String, publishedAt: String = "") {
         self.latestVersion = latestVersion
         self.downloadURL = downloadURL
         self.releaseURL = releaseURL
         self.notes = notes
+        self.publishedAt = publishedAt
     }
 }
 
@@ -127,13 +131,14 @@ public struct MacUpdateInfo: Sendable, Equatable {
 public final class UpdaterManager: ObservableObject {
     nonisolated public static let latestReleaseAPI = URL(string: "https://api.github.com/repos/reveuse12/two-way/releases/latest")!
     nonisolated public static let releasesPageURL = URL(string: "https://github.com/reveuse12/two-way/releases")!
+    nonisolated private static let sameTagGraceMs: Int64 = 5 * 60 * 1000
 
     @Published public private(set) var lastCheckedAt: Date?
     @Published public private(set) var availableUpdate: MacUpdateInfo?
     @Published public private(set) var isChecking: Bool = false
     @Published public private(set) var statusMessage: String?
 
-    private var dismissedVersion: String?
+    private var dismissedUpdateKey: String?
 
     public init() {}
 
@@ -143,6 +148,7 @@ public final class UpdaterManager: ObservableObject {
         if manual { statusMessage = "Checking for updates..." }
 
         let currentVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        let buildEpochMs = Int64((Bundle.main.infoDictionary?["TwoWayBuildEpochMs"] as? String) ?? "") ?? 0
         var request = URLRequest(url: Self.latestReleaseAPI)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("TwoWayMac/\(currentVersion)", forHTTPHeaderField: "User-Agent")
@@ -157,8 +163,8 @@ public final class UpdaterManager: ObservableObject {
                     if manual { statusMessage = "Update check returned HTTP \(http.statusCode)." }
                     return
                 }
-                if let info = Self.parseLatestRelease(data: data, currentVersion: currentVersion) {
-                    if dismissedVersion != info.latestVersion || manual {
+                if let info = Self.parseLatestRelease(data: data, currentVersion: currentVersion, buildEpochMs: buildEpochMs) {
+                    if dismissedUpdateKey != info.updateKey || manual {
                         availableUpdate = info
                     }
                     statusMessage = "Update v\(info.latestVersion) available."
@@ -174,22 +180,28 @@ public final class UpdaterManager: ObservableObject {
     }
 
     public func dismissUpdate() {
-        if let version = availableUpdate?.latestVersion {
-            dismissedVersion = version
+        if let key = availableUpdate?.updateKey {
+            dismissedUpdateKey = key
         }
         availableUpdate = nil
     }
 
-    public nonisolated static func parseLatestRelease(data: Data, currentVersion: String) -> MacUpdateInfo? {
+    public nonisolated static func parseLatestRelease(
+        data: Data,
+        currentVersion: String,
+        buildEpochMs: Int64 = 0
+    ) -> MacUpdateInfo? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if (root["draft"] as? Bool) == true { return nil }
         let tagName = (root["tag_name"] as? String) ?? ""
         let latest = normalizeVersion(tagName)
         let current = normalizeVersion(currentVersion)
-        guard !latest.isEmpty, isNewerVersion(latest: latest, current: current) else { return nil }
+        guard !latest.isEmpty else { return nil }
 
         let htmlURLString = (root["html_url"] as? String) ?? releasesPageURL.absoluteString
         let releaseURL = URL(string: htmlURLString) ?? releasesPageURL
         var downloadURL = releaseURL
+        var dmgUpdatedAt = ""
         if let assets = root["assets"] as? [[String: Any]] {
             for asset in assets {
                 if let name = asset["name"] as? String,
@@ -197,12 +209,39 @@ public final class UpdaterManager: ObservableObject {
                    let dl = asset["browser_download_url"] as? String,
                    let parsed = URL(string: dl) {
                     downloadURL = parsed
+                    dmgUpdatedAt = (asset["updated_at"] as? String) ?? ""
                     break
                 }
             }
         }
+        let publishedAt = dmgUpdatedAt.isEmpty ? ((root["published_at"] as? String) ?? "") : dmgUpdatedAt
+        let newerBySemver = isNewerVersion(latest: latest, current: current)
+        let assetEpochMs = parseISO8601EpochMs(publishedAt)
+        let newerByAssetUpload = buildEpochMs > 0 && assetEpochMs > (buildEpochMs + sameTagGraceMs)
+        guard newerBySemver || newerByAssetUpload else { return nil }
+
         let notes = (root["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return MacUpdateInfo(latestVersion: latest, downloadURL: downloadURL, releaseURL: releaseURL, notes: notes)
+        return MacUpdateInfo(
+            latestVersion: latest,
+            downloadURL: downloadURL,
+            releaseURL: releaseURL,
+            notes: notes,
+            publishedAt: publishedAt
+        )
+    }
+
+    private nonisolated static func parseISO8601EpochMs(_ raw: String) -> Int64 {
+        guard !raw.isEmpty else { return 0 }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = formatter.date(from: raw) {
+            return Int64(d.timeIntervalSince1970 * 1000)
+        }
+        formatter.formatOptions = [.withInternetDateTime]
+        if let d = formatter.date(from: raw) {
+            return Int64(d.timeIntervalSince1970 * 1000)
+        }
+        return 0
     }
 
     public nonisolated static func normalizeVersion(_ raw: String) -> String {

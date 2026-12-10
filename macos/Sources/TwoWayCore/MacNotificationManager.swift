@@ -25,7 +25,7 @@ public final class MacNotificationManager: NSObject, ObservableObject {
 
     public func refreshAuthorizationStatus() {
         guard hasBundle else { return }
-        UNUserNotificationCenter.current().getNotificationSettings { settings in
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
             let status = settings.authorizationStatus
             Task { @MainActor [weak self] in
                 self?.authorizationStatus = status
@@ -35,7 +35,7 @@ public final class MacNotificationManager: NSObject, ObservableObject {
 
     public func requestAuthorization() {
         guard hasBundle else { return }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, error in
             Task { @MainActor [weak self] in
                 if let error {
                     self?.lastDeliveryError = error.localizedDescription
@@ -100,7 +100,7 @@ public final class MacNotificationManager: NSObject, ObservableObject {
             content: content,
             trigger: nil
         )
-        let scheduleRequest: @Sendable () -> Void = {
+        let scheduleRequest: @Sendable () -> Void = { [weak self] in
             center.add(request) { error in
                 if let error {
                     Task { @MainActor [weak self] in
@@ -206,7 +206,7 @@ public final class MacNotificationManager: NSObject, ObservableObject {
             content: content,
             trigger: nil
         )
-        let scheduleRequest: @Sendable () -> Void = {
+        let scheduleRequest: @Sendable () -> Void = { [weak self] in
             center.add(request) { error in
                 if let error {
                     Task { @MainActor [weak self] in

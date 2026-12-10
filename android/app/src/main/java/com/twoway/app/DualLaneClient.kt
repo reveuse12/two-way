@@ -587,7 +587,9 @@ class DualLaneClient(
                 val code = obj.optInt("code")
                 if (code == 401) {
                     authRejected = true
-                    onLog("Pairing expired — scan QR code to reconnect")
+                    SpikeState.onPinPrompt?.invoke("", "")
+                    SpikeState.onServiceStatus?.invoke("AUTH_EXPIRED")
+                    onLog("Pairing expired — scan QR or tap nearby Mac to reconnect")
                 } else {
                     Log.d("TwoWay", "Mac Error $code: ${obj.optString("message")}")
                 }
@@ -633,6 +635,7 @@ class DualLaneClient(
 
     fun sendRecentPhotos(limit: Int = 12) {
         val ctx = context ?: return
+        if (!isReady || controlSocket == null) return
         scheduler.execute {
             val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 Manifest.permission.READ_MEDIA_IMAGES

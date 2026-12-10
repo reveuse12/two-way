@@ -473,13 +473,12 @@ public final class LocalServer: ObservableObject {
             sourceURL = zipURL
             isTempZip = true
         }
-        let data = try Data(contentsOf: sourceURL)
-        let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let (sha, totalBytes) = try Self.streamingSHA256AndSize(of: sourceURL)
         let mime = UTType(filenameExtension: sourceURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
         let offer = FileOfferPayload(
             fileName: sourceURL.lastPathComponent,
             mimeType: mime,
-            fileSize: UInt64(data.count),
+            fileSize: totalBytes,
             sha256Hash: sha
         )
         outgoingFiles[offer.transferId] = sourceURL
@@ -497,6 +496,21 @@ public final class LocalServer: ObservableObject {
         sendEnvelope(.fileOffer(offer), on: conn)
         appendLog("Offered file \(offer.fileName) (\(offer.fileSize) bytes) id=\(offer.transferId)")
         return offer
+    }
+
+    private static func streamingSHA256AndSize(of url: URL) throws -> (String, UInt64) {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var totalBytes: UInt64 = 0
+        while true {
+            let chunk = try handle.read(upToCount: 256 * 1024) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+            totalBytes += UInt64(chunk.count)
+        }
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return (digest, totalBytes)
     }
 
     private func cleanupTempOutgoingFile(for transferId: String, url: URL?) {
@@ -1246,7 +1260,7 @@ public final class LocalServer: ObservableObject {
             let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
             let ctx = NWConnection.ContentContext(identifier: "bulkChunk", metadata: [meta])
             let chunkCount = UInt64(chunk.count)
-            connection.send(content: chunk, contentContext: ctx, isComplete: true, completion: .contentProcessed { err in
+            connection.send(content: chunk, contentContext: ctx, isComplete: true, completion: .contentProcessed { [weak self] err in
                 if let err {
                     try? state.handle.close()
                     Task { @MainActor [weak self] in

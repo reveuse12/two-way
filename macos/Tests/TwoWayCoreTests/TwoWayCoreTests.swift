@@ -810,6 +810,24 @@ struct TwoWaySpikeRunner {
             throw NSError(domain: "TwoWayTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "UpdaterManager.parseLatestRelease failed"])
         }
 
+        let sameTagJson = """
+        {
+          "tag_name": "v1.0.0-alpha",
+          "html_url": "https://github.com/reveuse12/two-way/releases/tag/v1.0.0-alpha",
+          "assets": [
+            {
+              "name": "TwoWay-v1.0.dmg",
+              "updated_at": "2026-12-10T12:00:00Z",
+              "browser_download_url": "https://github.com/reveuse12/two-way/releases/download/v1.0.0-alpha/TwoWay-v1.0.dmg"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let oldBuildEpochMs: Int64 = 1796860800000 // 2026-12-10T00:00:00Z
+        guard UpdaterManager.parseLatestRelease(data: sameTagJson, currentVersion: "1.0.0", buildEpochMs: oldBuildEpochMs) != nil else {
+            throw NSError(domain: "TwoWayTests", code: 3, userInfo: [NSLocalizedDescriptionKey: "Expected same-tag newer asset update"])
+        }
+
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
         let pinEnv = WireEnvelope(sequenceId: 1, payload: .pinPrompt(PinPromptPayload(pinCode: "482910", hostName: "Prayag's MacBook")))
