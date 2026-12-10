@@ -19,6 +19,7 @@ import java.util.concurrent.ConcurrentHashMap
 class NotificationBridgeService : NotificationListenerService() {
     private val activeActions = ConcurrentHashMap<String, List<Notification.Action>>()
     private val cachedIcons = ConcurrentHashMap<String, String>() // iconHash -> base64 PNG
+    private val activeCallKeys = ConcurrentHashMap.newKeySet<String>()
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -97,6 +98,7 @@ class NotificationBridgeService : NotificationListenerService() {
         val actionsList = notif.actions?.toList().orEmpty()
         activeActions[item.key] = actionsList
         if (notif.category == Notification.CATEGORY_CALL) {
+            activeCallKeys.add(item.key)
             ConnectionHub.activeClient?.sendCallEvent(
                 callId = item.key,
                 state = "RINGING",
@@ -131,6 +133,14 @@ class NotificationBridgeService : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         val key = sbn?.key ?: return
         activeActions.remove(key)
+        if (activeCallKeys.remove(key)) {
+            ConnectionHub.activeClient?.sendCallEvent(
+                callId = key,
+                state = "ENDED",
+                callerName = "",
+                callerNumber = ""
+            )
+        }
         ConnectionHub.activeClient?.sendNotificationRemoved(key)
     }
 

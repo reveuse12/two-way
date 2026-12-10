@@ -203,6 +203,9 @@ public final class LocalServer: ObservableObject {
         self.notificationManager.onCallActionTriggered = { [weak self] callId, action in
             self?.sendCallAction(callId: callId, action: action)
         }
+        self.notificationManager.onCallNotificationCleared = { [weak self] callId in
+            self?.clearCall(callId: callId)
+        }
         self.clipboardWatcher.onTextCopied = { [weak self] text, hash in
             self?.sendClipboardText(text, hash: hash)
         }
@@ -398,15 +401,19 @@ public final class LocalServer: ObservableObject {
         guard let conn = targetConnection(for: resolvedDevice) else { return }
         sendEnvelope(.callAction(CallActionPayload(callId: callId, action: action)), on: conn)
         appendLog("Sent CallAction \(action.rawValue) for \(callId)")
-        if action == .decline {
-            if let devId = resolvedDevice, var phone = connectedPhones[devId] {
-                phone.call = nil
-                connectedPhones[devId] = phone
-            }
-            if latestCall?.callId == callId {
-                latestCall = nil
-            }
+        clearCall(callId: callId, deviceId: resolvedDevice)
+    }
+
+    public func clearCall(callId: String, deviceId: String? = nil) {
+        let resolvedDevice = deviceId ?? callToDeviceId.removeValue(forKey: callId)
+        if let devId = resolvedDevice, var phone = connectedPhones[devId], phone.call?.callId == callId {
+            phone.call = nil
+            connectedPhones[devId] = phone
         }
+        if latestCall?.callId == callId {
+            latestCall = nil
+        }
+        notificationManager.remove(notificationKey: "call-\(callId)")
     }
 
     public func acceptIncomingFile(transferId: String) {
@@ -904,6 +911,7 @@ public final class LocalServer: ObservableObject {
         case .notificationRemoved(let removed):
             notifications.removeAll { $0.notificationKey == removed.notificationKey }
             notificationManager.remove(notificationKey: removed.notificationKey)
+            clearCall(callId: removed.notificationKey)
             appendLog("Notification removed on phone: \(removed.notificationKey)")
 
         case .iconResponse(let iconResp):

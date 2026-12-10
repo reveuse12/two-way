@@ -1175,7 +1175,9 @@ struct LandingView: View {
                                                 replyText: ""
                                             )
                                         )
-                                        if !ok {
+                                        if ok {
+                                            server.removeLocalNotification(notificationKey: notif.notificationKey)
+                                        } else {
                                             vm.errorMessage = "Phone is not connected — could not trigger action."
                                         }
                                     }

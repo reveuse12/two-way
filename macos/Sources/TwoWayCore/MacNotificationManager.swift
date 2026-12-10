@@ -11,6 +11,7 @@ public final class MacNotificationManager: NSObject, ObservableObject {
     public var onNotificationDismissed: ((String) -> Void)?
     public var onNotificationViewed: ((String) -> Void)?
     public var onCallActionTriggered: ((String, CallActionPayload.Action) -> Void)?
+    public var onCallNotificationCleared: ((String) -> Void)?
     private var registeredCategories: Set<String> = []
     private let hasBundle = Bundle.main.bundleIdentifier != nil
 
@@ -268,10 +269,15 @@ extension MacNotificationManager: UNUserNotificationCenterDelegate {
         let actionKey = response.actionIdentifier
 
         if let callId = userInfo["callId"] as? String {
+            center.removeDeliveredNotifications(withIdentifiers: ["call-\(callId)"])
             if actionKey == "CALL_ANSWER" || actionKey == "CALL_DECLINE" {
                 let callAction: CallActionPayload.Action = actionKey == "CALL_ANSWER" ? .answer : .decline
                 Task { @MainActor [weak self] in
                     self?.onCallActionTriggered?(callId, callAction)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.onCallNotificationCleared?(callId)
                 }
             }
             completionHandler()
@@ -298,10 +304,12 @@ extension MacNotificationManager: UNUserNotificationCenterDelegate {
         let replyText = (response as? UNTextInputNotificationResponse)?.userText ?? ""
 
         if actionKey == UNNotificationDismissActionIdentifier {
+            center.removeDeliveredNotifications(withIdentifiers: [notifKey])
             Task { @MainActor [weak self] in
                 self?.onNotificationDismissed?(notifKey)
             }
         } else if actionKey == UNNotificationDefaultActionIdentifier {
+            center.removeDeliveredNotifications(withIdentifiers: [notifKey])
             Task { @MainActor [weak self] in
                 self?.onNotificationViewed?(notifKey)
             }
@@ -311,6 +319,7 @@ extension MacNotificationManager: UNUserNotificationCenterDelegate {
                 completionHandler()
                 return
             }
+            center.removeDeliveredNotifications(withIdentifiers: [notifKey])
             let payload = NotificationActionPayload(
                 notificationKey: notifKey,
                 actionKey: actionKey,
@@ -318,9 +327,7 @@ extension MacNotificationManager: UNUserNotificationCenterDelegate {
             )
             Task { @MainActor [weak self] in
                 self?.onActionTriggered?(payload)
-                if response is UNTextInputNotificationResponse {
-                    self?.onNotificationViewed?(notifKey)
-                }
+                self?.onNotificationViewed?(notifKey)
             }
         }
         completionHandler()
