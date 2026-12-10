@@ -358,6 +358,29 @@ private struct MenuBarPopoverView: View {
                     .controlSize(.small)
             }
 
+            if let pinReq = server.pendingPinPairing {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("\(pinReq.deviceName) wants to pair")
+                        .font(.caption.bold())
+                    HStack {
+                        Text(pinReq.pinCode)
+                            .font(.system(size: 16, weight: .bold, design: .monospaced))
+                            .tracking(2)
+                        Spacer()
+                        Button("Decline") { server.rejectPendingPinPairing() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        Button("Confirm") { server.confirmPendingPinPairing() }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+                            .controlSize(.small)
+                    }
+                }
+                .padding(10)
+                .background(Color.green.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+
             if let phone = server.connectedPhones.values.first {
                 HStack(spacing: 10) {
                     Image(systemName: "iphone")

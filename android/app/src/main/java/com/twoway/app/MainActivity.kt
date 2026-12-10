@@ -351,7 +351,7 @@ class MainActivity : ComponentActivity() {
                                 certSha256 = mac.fingerprint,
                                 nonce = "NEARBY_PIN"
                             )
-                            connectWithParams(pinParams, saveOnConnect = true)
+                            connectWithParams(pinParams, saveOnConnect = false)
                             addLog("Requesting 6-digit PIN pairing with ${mac.name}...")
                         }
                     },

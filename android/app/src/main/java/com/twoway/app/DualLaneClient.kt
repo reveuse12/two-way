@@ -100,6 +100,7 @@ class DualLaneClient(
 
         controlSocket = okHttp.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (controlSocket !== webSocket) return
                 isConnecting.set(false)
                 reconnectAttempt.set(0)
                 Log.d("TwoWay", "Control Lane connected (${response.handshake?.tlsVersion})")
@@ -118,14 +119,16 @@ class DualLaneClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (controlSocket !== webSocket) return
                 handleControlText(webSocket, text)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (controlSocket !== webSocket) return
                 val wasReady = isReady
                 isConnecting.set(false)
                 isReady = false
-                if (controlSocket === webSocket) controlSocket = null
+                controlSocket = null
                 SpikeState.onServiceStatus?.invoke("DISCONNECTED")
                 Log.d("TwoWay", "Control Lane failure: ${t.message}")
                 if (wasReady) {
@@ -135,10 +138,11 @@ class DualLaneClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (controlSocket !== webSocket) return
                 val wasReady = isReady
                 isConnecting.set(false)
                 isReady = false
-                if (controlSocket === webSocket) controlSocket = null
+                controlSocket = null
                 SpikeState.onServiceStatus?.invoke("DISCONNECTED")
                 Log.d("TwoWay", "Control Lane closed: $code $reason")
                 if (wasReady && code != 1000) {
@@ -160,6 +164,8 @@ class DualLaneClient(
 
     fun updateEndpoint(ip: String, port: Int) {
         if (isClosedByUser || authRejected) return
+        // Do not interrupt an in-flight QR or 6-digit PIN pairing handshake.
+        if (params.nonce.isNotEmpty() && !isReady) return
         if (params.ip == ip && params.port == port) {
             if (!isReady) reconnectIfNeeded()
             return
@@ -167,9 +173,10 @@ class DualLaneClient(
         params = params.copy(ip = ip, port = port, nonce = "")
         if (!isReady) {
             Log.d("TwoWay", "Discovered paired Mac at $ip:$port via Wi-Fi")
-            isConnecting.set(false)
-            controlSocket?.cancel()
+            val oldSocket = controlSocket
             controlSocket = null
+            oldSocket?.cancel()
+            isConnecting.set(false)
             reconnectIfNeeded()
         }
     }

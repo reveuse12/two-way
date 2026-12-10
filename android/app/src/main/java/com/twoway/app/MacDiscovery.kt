@@ -84,9 +84,10 @@ class MacDiscovery(
                 }
 
                 override fun onServiceUpdated(updatedInfo: NsdServiceInfo) {
-                    val ipv4 = updatedInfo.hostAddresses
-                        .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
-                        ?.hostAddress
+                    val v4s = updatedInfo.hostAddresses
+                        .filterIsInstance<Inet4Address>()
+                        .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                    val ipv4 = (v4s.firstOrNull { it.isSiteLocalAddress } ?: v4s.firstOrNull())?.hostAddress
                     val port = updatedInfo.port
                     if (!ipv4.isNullOrBlank() && port in 1..65535) {
                         onDiscovered(ipv4, port)
