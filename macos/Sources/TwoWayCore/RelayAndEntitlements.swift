@@ -129,7 +129,7 @@ public struct MacUpdateInfo: Sendable, Equatable {
 
 @MainActor
 public final class UpdaterManager: ObservableObject {
-    nonisolated public static let latestReleaseAPI = URL(string: "https://api.github.com/repos/reveuse12/two-way/releases/latest")!
+    nonisolated public static let latestReleaseAPI = URL(string: "https://api.github.com/repos/reveuse12/two-way/releases?per_page=5")!
     nonisolated public static let releasesPageURL = URL(string: "https://github.com/reveuse12/two-way/releases")!
     nonisolated private static let sameTagGraceMs: Int64 = 5 * 60 * 1000
 
@@ -191,7 +191,16 @@ public final class UpdaterManager: ObservableObject {
         currentVersion: String,
         buildEpochMs: Int64 = 0
     ) -> MacUpdateInfo? {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        guard let parsedJson = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        let root: [String: Any]
+        if let arr = parsedJson as? [[String: Any]],
+           let first = arr.first(where: { ($0["draft"] as? Bool) != true }) {
+            root = first
+        } else if let obj = parsedJson as? [String: Any] {
+            root = obj
+        } else {
+            return nil
+        }
         if (root["draft"] as? Bool) == true { return nil }
         let tagName = (root["tag_name"] as? String) ?? ""
         let latest = normalizeVersion(tagName)

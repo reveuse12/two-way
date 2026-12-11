@@ -18,7 +18,7 @@ data class AppUpdateInfo(
 }
 
 object AppUpdateChecker {
-    private const val LATEST_RELEASE_API = "https://api.github.com/repos/reveuse12/two-way/releases/latest"
+    private const val LATEST_RELEASE_API = "https://api.github.com/repos/reveuse12/two-way/releases?per_page=5"
     private const val PREFS_NAME = "twoway_updates"
     private const val KEY_DISMISSED = "dismissed_update_key"
     private const val SAME_TAG_GRACE_MS = 5 * 60 * 1000L
@@ -73,7 +73,21 @@ object AppUpdateChecker {
         currentVersionName: String,
         buildEpochMs: Long
     ): AppUpdateInfo? {
-        val root = runCatching { JSONObject(json) }.getOrNull() ?: return null
+        val trimmed = json.trim()
+        val root: JSONObject = if (trimmed.startsWith("[")) {
+            val arr = runCatching { org.json.JSONArray(trimmed) }.getOrNull() ?: return null
+            var chosen: JSONObject? = null
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                if (!item.optBoolean("draft", false)) {
+                    chosen = item
+                    break
+                }
+            }
+            chosen ?: return null
+        } else {
+            runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+        }
         if (root.optBoolean("draft", false)) return null
         val tag = root.optString("tag_name").trim()
         val htmlUrl = root.optString("html_url").trim()
