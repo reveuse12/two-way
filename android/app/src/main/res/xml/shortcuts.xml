@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="send_photos"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_menu_gallery"
+        android:shortcutShortLabel="@string/shortcut_send_photos">
+        <intent
+            android:action="com.twoway.app.ACTION_SEND_PHOTOS"
+            android:targetPackage="com.twoway.app"
+            android:targetClass="com.twoway.app.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="send_files"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_menu_upload"
+        android:shortcutShortLabel="@string/shortcut_send_files">
+        <intent
+            android:action="com.twoway.app.ACTION_SEND_FILES"
+            android:targetPackage="com.twoway.app"
+            android:targetClass="com.twoway.app.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="sync_clipboard"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_menu_edit"
+        android:shortcutShortLabel="@string/shortcut_sync_clipboard">
+        <intent
+            android:action="com.twoway.app.ACTION_SYNC_CLIPBOARD"
+            android:targetPackage="com.twoway.app"
+            android:targetClass="com.twoway.app.MainActivity" />
+    </shortcut>
+</shortcuts>

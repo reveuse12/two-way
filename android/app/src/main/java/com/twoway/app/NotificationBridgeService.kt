@@ -128,6 +128,26 @@ class NotificationBridgeService : NotificationListenerService() {
             postTime = item.postTime
         )
         ConnectionHub.activeClient?.sendNotification(event)
+
+        if (!event.isSensitive && NotificationFilterStore.isOtpAutoCopyEnabled(applicationContext)) {
+            extractOtpCode(title, body)?.let { otp ->
+                ConnectionHub.activeClient?.sendClipboardText(otp)
+                SpikeState.onServiceStatus?.invoke("Copied OTP $otp to Mac clipboard")
+            }
+        }
+    }
+
+    companion object {
+        private val OTP_KEYWORD_REGEX = Regex(
+            "(?i)\\b(otp|code|verification|verify|passcode|pin|2fa|one[- ]time|login|security)\\b"
+        )
+        private val OTP_DIGITS_REGEX = Regex("\\b(\\d{4,8})\\b")
+
+        internal fun extractOtpCode(title: String, body: String): String? {
+            val combined = "$title $body"
+            if (!OTP_KEYWORD_REGEX.containsMatchIn(combined)) return null
+            return OTP_DIGITS_REGEX.find(combined)?.groupValues?.getOrNull(1)
+        }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {

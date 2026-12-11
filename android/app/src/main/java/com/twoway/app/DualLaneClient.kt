@@ -232,6 +232,7 @@ class DualLaneClient(
 
     fun sendClipboardText(text: String, hash: Long = ClipboardEchoSuppressor.fnv1a64(text)) {
         if (context != null && !NotificationFilterStore.isClipboardEnabled(context)) return
+        SpikeState.onClipRecorded?.invoke(text)
         val sent = sendOrQueue(priority = QueuePriority.HIGH, queueKey = "clipboard") { seq ->
             WireCodec.clipboard(seq, text = text, contentHash = hash)
         }
@@ -478,6 +479,7 @@ class DualLaneClient(
                 val hash = obj.optLong("contentHash", ClipboardEchoSuppressor.fnv1a64(clipText))
                 if (clipText.isNotEmpty()) {
                     SpikeState.clipboardEchoSuppressor.recordInbound(hash)
+                    SpikeState.onClipRecorded?.invoke(clipText)
                     val cm = context?.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText("TwoWay", clipText))
                     onLog("Clipboard from Mac (${clipText.length} chars)")

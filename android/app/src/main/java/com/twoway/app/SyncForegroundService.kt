@@ -6,13 +6,22 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.provider.MediaStore
 
 class SyncForegroundService : Service() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var photoObserver: ContentObserver? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val refreshPhotosRunnable = Runnable {
+        ConnectionHub.activeClient?.sendRecentPhotos(12)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -26,6 +35,21 @@ class SyncForegroundService : Service() {
         runCatching {
             cm?.registerDefaultNetworkCallback(callback)
             networkCallback = callback
+        }
+
+        val observer = object : ContentObserver(mainHandler) {
+            override fun onChange(selfChange: Boolean) {
+                mainHandler.removeCallbacks(refreshPhotosRunnable)
+                mainHandler.postDelayed(refreshPhotosRunnable, 1500L)
+            }
+        }
+        runCatching {
+            contentResolver.registerContentObserver(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                true,
+                observer
+            )
+            photoObserver = observer
         }
 
         ensureDiscoveryStarted()
@@ -83,6 +107,11 @@ class SyncForegroundService : Service() {
 
     override fun onDestroy() {
         MacDiscoveryHub.stop()
+        mainHandler.removeCallbacks(refreshPhotosRunnable)
+        photoObserver?.let { obs ->
+            runCatching { contentResolver.unregisterContentObserver(obs) }
+        }
+        photoObserver = null
         networkCallback?.let { cb ->
             runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
         }

@@ -169,6 +169,9 @@ class Phase0SpikeTests {
         assertEquals("recentPhotosResponse", parsedPhotos!!.first)
         assertEquals(false, parsedPhotos.second.getBoolean("permissionRequired"))
         assertEquals(1, parsedPhotos.second.getJSONArray("photos").length())
+
+        assertEquals("482910", NotificationBridgeService.extractOtpCode("Bank", "Your verification code is 482910"))
+        assertNull(NotificationBridgeService.extractOtpCode("John", "Meet me at 1230 today"))
     }
 
     @Test

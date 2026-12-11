@@ -117,6 +117,7 @@ private val TwoWayDarkColors = darkColorScheme(
 
 class MainActivity : ComponentActivity() {
     private val logsState = mutableStateListOf<String>()
+    private val recentClipsState = mutableStateListOf<String>()
     private val transfersState = mutableStateListOf<FileTransferStatus>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var mediaAndBatteryObserver: MediaAndBatteryObserver? = null
@@ -217,6 +218,18 @@ class MainActivity : ComponentActivity() {
                 photoPermissionRequiredState = required
             }
         }
+        SpikeState.onClipRecorded = { rawText ->
+            val trimmed = rawText.trim()
+            if (trimmed.isNotEmpty() && trimmed.length <= 2000) {
+                runOnUiThread {
+                    recentClipsState.remove(trimmed)
+                    recentClipsState.add(0, trimmed)
+                    if (recentClipsState.size > 10) {
+                        recentClipsState.removeAt(recentClipsState.lastIndex)
+                    }
+                }
+            }
+        }
         SpikeState.onTransferProgress = { status ->
             runOnUiThread {
                 val idx = transfersState.indexOfFirst { it.transferId == status.transferId }
@@ -260,6 +273,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = colors) {
                 TwoWayLandingPage(
                     logs = logsState,
+                    recentClips = recentClipsState,
                     transfers = transfersState,
                     isPaired = isPairedState,
                     isAuthExpired = isAuthExpiredState,
@@ -390,6 +404,11 @@ class MainActivity : ComponentActivity() {
                     },
                     onClearHistory = {
                         logsState.clear()
+                    },
+                    onCopyClip = { clipText ->
+                        val cm = getSystemService(CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("TwoWay", clipText))
+                        addLog("Copied clip to phone clipboard")
                     }
                 )
             }
@@ -418,6 +437,22 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleDeepLink(intent: Intent?) {
+        when (intent?.action) {
+            "com.twoway.app.ACTION_SEND_PHOTOS" -> {
+                mediaPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                )
+                return
+            }
+            "com.twoway.app.ACTION_SEND_FILES" -> {
+                filePickerLauncher.launch(arrayOf("*/*"))
+                return
+            }
+            "com.twoway.app.ACTION_SYNC_CLIPBOARD" -> {
+                startActivity(Intent(this, ClipboardTrampolineActivity::class.java))
+                return
+            }
+        }
         val uriStr = intent?.data?.toString() ?: return
         val parsed = PairingParser.parse(uriStr) ?: return
         connectWithParams(parsed, saveOnConnect = true)
@@ -508,6 +543,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun TwoWayLandingPage(
     logs: List<String>,
+    recentClips: List<String>,
     transfers: List<FileTransferStatus>,
     isPaired: Boolean,
     isAuthExpired: Boolean,
@@ -540,7 +576,8 @@ fun TwoWayLandingPage(
     onRequestPhotoPermission: () -> Unit,
     onOpenHotspotSettings: () -> Unit,
     onDisconnect: () -> Unit,
-    onClearHistory: () -> Unit
+    onClearHistory: () -> Unit,
+    onCopyClip: (String) -> Unit
 ) {
     var showPasteUri by remember { mutableStateOf(false) }
     var pairUri by remember { mutableStateOf("") }
@@ -658,6 +695,33 @@ fun TwoWayLandingPage(
             ) { currentTab ->
             if (currentTab == 2) {
                 Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (recentClips.isNotEmpty()) {
+                    Text("Recent Shared Clips", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    recentClips.take(5).forEach { clip ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    clip,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = { onCopyClip(clip) }, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                                    Text("Copy")
+                                }
+                            }
+                        }
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -748,6 +812,7 @@ fun TwoWayLandingPage(
                     var notifEnabled by remember { mutableStateOf(NotificationFilterStore.isNotificationsEnabled(ctx)) }
                     var clipEnabled by remember { mutableStateOf(NotificationFilterStore.isClipboardEnabled(ctx)) }
                     var mediaEnabled by remember { mutableStateOf(NotificationFilterStore.isMediaBatteryEnabled(ctx)) }
+                    var otpEnabled by remember { mutableStateOf(NotificationFilterStore.isOtpAutoCopyEnabled(ctx)) }
                     var showFilter by remember { mutableStateOf(false) }
                     var seenApps by remember(showFilter) { mutableStateOf(NotificationFilterStore.getSeenApps(ctx)) }
 
@@ -774,6 +839,10 @@ fun TwoWayLandingPage(
                             ModuleToggleRow("Media & Battery Status", mediaEnabled) {
                                 mediaEnabled = it
                                 NotificationFilterStore.setMediaBatteryEnabled(ctx, it)
+                            }
+                            ModuleToggleRow("Auto-Copy OTP Codes", otpEnabled) {
+                                otpEnabled = it
+                                NotificationFilterStore.setOtpAutoCopyEnabled(ctx, it)
                             }
                             HorizontalDivider(color = MaterialTheme.colorScheme.outline, modifier = Modifier.padding(vertical = 4.dp))
                             Row(

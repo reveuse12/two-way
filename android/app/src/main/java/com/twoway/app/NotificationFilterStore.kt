@@ -10,6 +10,7 @@ object NotificationFilterStore {
     private const val KEY_MOD_NOTIF = "mod_notifications"
     private const val KEY_MOD_CLIP = "mod_clipboard"
     private const val KEY_MOD_MEDIA = "mod_media_battery"
+    private const val KEY_MOD_OTP = "mod_otp_autocopy"
 
     fun isNotificationsEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_MOD_NOTIF, true)
@@ -30,6 +31,13 @@ object NotificationFilterStore {
 
     fun setMediaBatteryEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_MOD_MEDIA, enabled).apply()
+    }
+
+    fun isOtpAutoCopyEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_MOD_OTP, true)
+
+    fun setOtpAutoCopyEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_MOD_OTP, enabled).apply()
     }
 
     fun isMuted(context: Context, packageName: String): Boolean {

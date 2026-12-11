@@ -1231,6 +1231,32 @@ struct LandingView: View {
     @ViewBuilder
     private var historyTabBody: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if !server.clipboardHistory.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Recent Shared Clips")
+                        .font(.subheadline.weight(.semibold))
+                    ForEach(server.clipboardHistory.prefix(5), id: \.self) { clip in
+                        HStack(spacing: 8) {
+                            Text(clip)
+                                .font(.caption)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button("Copy") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(clip, forType: .string)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.quaternary.opacity(0.25))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+                .padding(.bottom, 6)
+            }
+
             HStack {
                 Text("Sync History")
                     .font(.headline)
@@ -1251,7 +1277,7 @@ struct LandingView: View {
                     .padding(.vertical, 12)
             } else {
                 ForEach(server.history) { entry in
-                    HStack(alignment: .top, spacing: 10) {
+                    let row = HStack(alignment: .top, spacing: 10) {
                         Image(systemName: historyIcon(for: entry.category))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
@@ -1267,6 +1293,11 @@ struct LandingView: View {
                             }
                         }
                         Spacer()
+                        if let actionURL = entry.actionURL {
+                            Image(systemName: actionURL.isFileURL ? "folder" : "arrow.up.forward.square")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         Text(entry.timestamp.formatted(date: .omitted, time: .shortened))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -1274,6 +1305,21 @@ struct LandingView: View {
                     .padding(10)
                     .background(.quaternary.opacity(0.28))
                     .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                    if let actionURL = entry.actionURL {
+                        Button {
+                            if actionURL.isFileURL {
+                                NSWorkspace.shared.activateFileViewerSelecting([actionURL])
+                            } else {
+                                NSWorkspace.shared.open(actionURL)
+                            }
+                        } label: {
+                            row
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        row
+                    }
                 }
             }
         }

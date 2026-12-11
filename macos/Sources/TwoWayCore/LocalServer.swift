@@ -25,12 +25,14 @@ public struct SyncHistoryEntry: Identifiable, Sendable {
     public let category: String
     public let title: String
     public let detail: String
+    public let actionURL: URL?
 
-    public init(timestamp: Date = Date(), category: String, title: String, detail: String = "") {
+    public init(timestamp: Date = Date(), category: String, title: String, detail: String = "", actionURL: URL? = nil) {
         self.timestamp = timestamp
         self.category = category
         self.title = title
         self.detail = detail
+        self.actionURL = actionURL
     }
 }
 
@@ -112,6 +114,7 @@ public final class LocalServer: ObservableObject {
     @Published public private(set) var connectedClients: Int = 0
     @Published public private(set) var logs: [String] = []
     @Published public private(set) var history: [SyncHistoryEntry] = []
+    @Published public private(set) var clipboardHistory: [String] = []
     @Published public private(set) var lastClipboardReceived: String = ""
     @Published public private(set) var notifications: [NotificationEventPayload] = []
     @Published public private(set) var pendingConfirmations: [PendingIncomingTransfer] = []
@@ -339,6 +342,7 @@ public final class LocalServer: ObservableObject {
             sendEnvelope(.clipboard(ClipboardPayload(text: text, contentHash: h)), on: conn)
         }
         recordHistory("clipboard", "Clipboard sent to phone", "\(text.count) characters")
+        recordClipboardHistory(text)
         appendLog("Sent Mac clipboard (\(text.count) chars) to \(controlConnections.count) device(s)")
     }
 
@@ -392,7 +396,7 @@ public final class LocalServer: ObservableObject {
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else { return }
         sendEnvelope(.openUrl(OpenUrlPayload(url: url.absoluteString)), on: conn)
-        recordHistory("link", "Sent link to phone", url.host ?? url.absoluteString)
+        recordHistory("link", "Sent link to phone", url.host ?? url.absoluteString, actionURL: url)
         appendLog("Sent Open URL to Android: \(url.absoluteString)")
     }
 
@@ -946,6 +950,7 @@ public final class LocalServer: ObservableObject {
                 lastClipboardReceived = clip.text
                 clipboardWatcher.applyInboundText(clip.text, hash: clip.contentHash)
                 recordHistory("clipboard", "Clipboard from phone", "\(clip.text.count) characters")
+                recordClipboardHistory(clip.text)
                 appendLog("Clipboard received (\(clip.text.count) chars)")
             } else if let b64 = clip.imagePngBase64, let png = Data(base64Encoded: b64) {
                 clipboardWatcher.applyInboundImage(png)
@@ -1075,7 +1080,7 @@ public final class LocalServer: ObservableObject {
                let scheme = url.scheme?.lowercased(),
                scheme == "http" || scheme == "https" {
                 NSWorkspace.shared.open(url)
-                recordHistory("link", "Opened link from phone", url.host ?? url.absoluteString)
+                recordHistory("link", "Opened link from phone", url.host ?? url.absoluteString, actionURL: url)
                 appendLog("Opened URL from Android: \(url.absoluteString)")
             }
 
@@ -1195,7 +1200,7 @@ public final class LocalServer: ObservableObject {
                 scheduleTransferRemoval(id: transferId)
                 let devName = connectionToDeviceId[ObjectIdentifier(connection)].flatMap { connectedPhones[$0]?.deviceName }
                 notificationManager.presentReceivedFile(at: savedURL, fromDeviceName: devName)
-                recordHistory("file", "Received file", savedURL.lastPathComponent)
+                recordHistory("file", "Received file", savedURL.lastPathComponent, actionURL: savedURL)
                 appendLog("Saved & verified file: \(savedURL.lastPathComponent)")
             }
             sendText("BULK_VERIFIED:\(transferId)", on: connection)
@@ -1348,8 +1353,18 @@ public final class LocalServer: ObservableObject {
         history.removeAll()
     }
 
-    private func recordHistory(_ category: String, _ title: String, _ detail: String = "") {
-        history.insert(SyncHistoryEntry(category: category, title: title, detail: detail), at: 0)
+    private func recordClipboardHistory(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 2000 else { return }
+        clipboardHistory.removeAll { $0 == trimmed }
+        clipboardHistory.insert(trimmed, at: 0)
+        if clipboardHistory.count > 10 {
+            clipboardHistory.removeLast(clipboardHistory.count - 10)
+        }
+    }
+
+    private func recordHistory(_ category: String, _ title: String, _ detail: String = "", actionURL: URL? = nil) {
+        history.insert(SyncHistoryEntry(category: category, title: title, detail: detail, actionURL: actionURL), at: 0)
         if history.count > 100 {
             history.removeLast(history.count - 100)
         }
