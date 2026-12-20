@@ -54,6 +54,7 @@ public enum FileGuard {
 public final class IncomingFileWriter: @unchecked Sendable {
     public let offer: FileOfferPayload
     public let destinationDir: URL
+    public let resumeOffset: UInt64
     private let tempURL: URL
     private var fileHandle: FileHandle?
     private var hasher = SHA256()
@@ -66,10 +67,37 @@ public final class IncomingFileWriter: @unchecked Sendable {
         self.destinationDir = destinationDir ?? defaultDir
         try FileManager.default.createDirectory(at: self.destinationDir, withIntermediateDirectories: true)
 
-        self.tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("twoway-\(offer.transferId).part")
-        FileManager.default.createFile(atPath: tempURL.path, contents: nil)
-        self.fileHandle = try FileHandle(forWritingTo: tempURL)
+        let partialDir = self.destinationDir.appendingPathComponent(".partial", isDirectory: true)
+        try FileManager.default.createDirectory(at: partialDir, withIntermediateDirectories: true)
+        let safeKey = offer.sha256Hash.filter { $0.isHexDigit }.prefix(32)
+        let partName = safeKey.isEmpty ? offer.transferId : String(safeKey)
+        self.tempURL = partialDir.appendingPathComponent("\(partName).part")
+
+        var initialBytes: UInt64 = 0
+        if !offer.isClipboardImage,
+           FileManager.default.fileExists(atPath: tempURL.path),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: tempURL.path),
+           let existingSize = (attrs[.size] as? NSNumber)?.uint64Value,
+           existingSize > 0 && existingSize < offer.fileSize {
+            let reader = try FileHandle(forReadingFrom: tempURL)
+            defer { try? reader.close() }
+            while true {
+                let chunk = try reader.read(upToCount: 256 * 1024) ?? Data()
+                if chunk.isEmpty { break }
+                hasher.update(data: chunk)
+            }
+            initialBytes = existingSize
+        } else {
+            FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+        }
+
+        self.resumeOffset = initialBytes
+        self.bytesWritten = initialBytes
+        let handle = try FileHandle(forWritingTo: tempURL)
+        if initialBytes > 0 {
+            try handle.seekToEnd()
+        }
+        self.fileHandle = handle
     }
 
     public func appendChunk(_ data: Data) throws {
@@ -100,10 +128,12 @@ public final class IncomingFileWriter: @unchecked Sendable {
         return targetURL
     }
 
-    public func abort() {
+    public func abort(keepPartial: Bool = false) {
         try? fileHandle?.close()
         fileHandle = nil
-        try? FileManager.default.removeItem(at: tempURL)
+        if !keepPartial {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
     }
 
     private func uniqueDestinationURL(for fileName: String) -> URL {

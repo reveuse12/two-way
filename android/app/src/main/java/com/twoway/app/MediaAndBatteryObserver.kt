@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
@@ -12,6 +13,8 @@ import android.media.session.PlaybackState
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
+import android.util.Base64
+import java.io.ByteArrayOutputStream
 
 class MediaAndBatteryObserver(private val context: Context) {
     private var batteryReceiver: BroadcastReceiver? = null
@@ -97,10 +100,22 @@ class MediaAndBatteryObserver(private val context: Context) {
         val meta = active.metadata
         val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
         val artist = meta?.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty()
+        val durationMs = meta?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.takeIf { it > 0L }
+        val artBmp = meta?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: meta?.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+        val artworkBase64 = artBmp?.let { bmp ->
+            runCatching {
+                val scaled = Bitmap.createScaledBitmap(bmp, 96, 96, true)
+                val baos = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 70, baos)
+                if (scaled !== bmp) scaled.recycle()
+                Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+            }.getOrNull()
+        }
         val state = active.playbackState
         val isPlaying = state?.state == PlaybackState.STATE_PLAYING
         val pos = state?.position ?: 0L
-        ConnectionHub.activeClient?.sendMediaState(title, artist, isPlaying, pos)
+        ConnectionHub.activeClient?.sendMediaState(title, artist, isPlaying, pos, durationMs, artworkBase64)
     }
 
     fun executeCommand(command: String) {

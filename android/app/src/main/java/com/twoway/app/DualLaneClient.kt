@@ -283,11 +283,22 @@ class DualLaneClient(
         }
     }
 
-    fun sendMediaState(title: String, artist: String, isPlaying: Boolean, positionMs: Long = 0L) {
+    fun sendMediaState(
+        title: String,
+        artist: String,
+        isPlaying: Boolean,
+        positionMs: Long = 0L,
+        durationMs: Long? = null,
+        artworkBase64: String? = null
+    ) {
         if (context != null && !NotificationFilterStore.isMediaBatteryEnabled(context)) return
         sendOrQueue(priority = QueuePriority.LOW, queueKey = "media") { seq ->
-            WireCodec.mediaState(seq, title, artist, isPlaying, positionMs)
+            WireCodec.mediaState(seq, title, artist, isPlaying, positionMs, durationMs, artworkBase64)
         }
+    }
+
+    fun sendRemoteInput(action: String, dx: Double = 0.0, dy: Double = 0.0) {
+        controlSocket?.send(WireCodec.remoteInput(outboundSeq.incrementAndGet(), action, dx, dy))
     }
 
     fun sendBatteryStatus(levelPercent: Int, isCharging: Boolean, networkType: String) {
@@ -634,7 +645,127 @@ class DualLaneClient(
                     onLog("Sending requested photo #$photoId to Mac")
                 }
             }
+            "deviceControl" -> {
+                handleDeviceControl(obj.optString("command"))
+            }
+            "composeSms" -> {
+                handleComposeSms(obj.optString("phoneNumber"), obj.optString("message"))
+            }
         }
+    }
+
+    private fun handleDeviceControl(command: String) {
+        val ctx = context ?: return
+        val audio = ctx.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+        when (command) {
+            "RING_NORMAL" -> {
+                runCatching { audio?.ringerMode = android.media.AudioManager.RINGER_MODE_NORMAL }
+                onLog("Phone ringer set to Normal")
+            }
+            "RING_VIBRATE" -> {
+                runCatching { audio?.ringerMode = android.media.AudioManager.RINGER_MODE_VIBRATE }
+                onLog("Phone ringer set to Vibrate")
+            }
+            "RING_SILENT" -> {
+                val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                if (nm?.isNotificationPolicyAccessGranted == true) {
+                    runCatching { audio?.ringerMode = android.media.AudioManager.RINGER_MODE_SILENT }
+                    onLog("Phone ringer set to Silent")
+                } else {
+                    runCatching { audio?.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_MUTE, 0) }
+                    onLog("Muted media (grant DND policy access for full Silent mode)")
+                }
+            }
+            "VOL_UP" -> {
+                audio?.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_RAISE, android.media.AudioManager.FLAG_SHOW_UI)
+            }
+            "VOL_DOWN" -> {
+                audio?.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_LOWER, android.media.AudioManager.FLAG_SHOW_UI)
+            }
+            "CAMERA_SNAP" -> {
+                val intent = Intent(ctx, QuickCameraActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching { ctx.startActivity(intent) }
+                onLog("Opened Camera Snap for Mac")
+            }
+            "TAKE_SCREENSHOT" -> {
+                pullLatestScreenshot(ctx)
+            }
+        }
+    }
+
+    private fun pullLatestScreenshot(ctx: Context) {
+        scheduler.execute {
+            val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                Manifest.permission.READ_MEDIA_IMAGES
+            } else {
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            }
+            if (ContextCompat.checkSelfPermission(ctx, permission) != PackageManager.PERMISSION_GRANTED) {
+                SpikeState.onPhotoPermissionRequired?.invoke(true)
+                onLog("Allow Photo Access to pull screenshots to Mac")
+                return@execute
+            }
+            val projection = arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DISPLAY_NAME)
+            val selection = "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? OR ${MediaStore.Images.Media.DISPLAY_NAME} LIKE ?"
+            val args = arrayOf("%Screenshot%", "%Screenshot%")
+            val sortOrder = "${MediaStore.Images.Media.DATE_TAKEN} DESC"
+            val foundUri: Uri? = runCatching {
+                ctx.contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    args,
+                    sortOrder
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        val id = c.getLong(c.getColumnIndexOrThrow(MediaStore.Images.Media._ID))
+                        ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                    } else null
+                }
+            }.getOrNull()
+            if (foundUri != null) {
+                sendFileUri(foundUri)
+                onLog("Sent latest screenshot to Mac")
+            } else {
+                sendRecentPhotos(12)
+                onLog("No screenshot found — refreshed recent photos")
+            }
+        }
+    }
+
+    private fun handleComposeSms(phoneNumber: String, message: String) {
+        val ctx = context ?: return
+        if (phoneNumber.isBlank() || message.isBlank()) return
+        val hasSmsPerm = ContextCompat.checkSelfPermission(ctx, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+        if (hasSmsPerm) {
+            val sent = runCatching {
+                val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    ctx.getSystemService(android.telephony.SmsManager::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    android.telephony.SmsManager.getDefault()
+                }
+                val parts = smsManager?.divideMessage(message)
+                if (parts != null && parts.size > 1) {
+                    smsManager.sendMultipartTextMessage(phoneNumber, null, parts, null, null)
+                } else {
+                    smsManager?.sendTextMessage(phoneNumber, null, message, null, null)
+                }
+                true
+            }.getOrDefault(false)
+            if (sent) {
+                onLog("Sent SMS to $phoneNumber from Mac")
+                return
+            }
+        }
+        val intent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(phoneNumber)}")).apply {
+            putExtra("sms_body", message)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { ctx.startActivity(intent) }
+        onLog("Opened SMS composer for $phoneNumber")
     }
 
     fun sendRecentPhotos(limit: Int = 12) {
@@ -792,13 +923,20 @@ class DualLaneClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (text == "BULK_READY:${offer.transferId}") {
+                if (text == "BULK_READY:${offer.transferId}" || text.startsWith("BULK_READY:${offer.transferId}:")) {
+                    val resumeOffset = text.substringAfter("BULK_READY:${offer.transferId}:", "0").toLongOrNull()?.coerceAtLeast(0L) ?: 0L
                     bulkExecutor.execute {
                         runCatching {
                             val buf = ByteArray(64 * 1024)
-                            var sentBytes = 0L
+                            var sentBytes = resumeOffset
                             var lastUiAt = 0L
                             stagedFile.inputStream().use { input ->
+                                var remaining = resumeOffset
+                                while (remaining > 0L) {
+                                    val skipped = input.skip(remaining)
+                                    if (skipped <= 0L) break
+                                    remaining -= skipped
+                                }
                                 while (!isClosedByUser && !cancelledTransfers.contains(offer.transferId)) {
                                     while (webSocket.queueSize() > 2 * 1024 * 1024 && !isClosedByUser && !cancelledTransfers.contains(offer.transferId)) {
                                         Thread.sleep(15)

@@ -36,6 +36,8 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -58,6 +60,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -581,6 +584,7 @@ fun TwoWayLandingPage(
     onCopyClip: (String) -> Unit
 ) {
     var showPasteUri by remember { mutableStateOf(false) }
+    var showMacRemote by remember { mutableStateOf(false) }
     var pairUri by remember { mutableStateOf("") }
     var selectedTab by remember { mutableStateOf(0) } // 0 = Home, 1 = Modules, 2 = History
     val emerald = Color(0xFF10B981)
@@ -1243,6 +1247,84 @@ fun TwoWayLandingPage(
                             onClick = { selectedTab = 1 },
                             modifier = Modifier.weight(1f)
                         )
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        BentoHomeTile(
+                            title = "Mac Remote",
+                            subtitle = if (showMacRemote) "Hide controls" else "Slides, trackpad & lock",
+                            accent = emerald,
+                            onClick = { showMacRemote = !showMacRemote },
+                            modifier = Modifier.weight(1f)
+                        )
+                        BentoHomeTile(
+                            title = "Lock Mac",
+                            subtitle = "Sleep display now",
+                            accent = Color(0xFFEF4444),
+                            onClick = { ConnectionHub.activeClient?.sendRemoteInput("LOCK_MAC") },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    AnimatedVisibility(visible = showMacRemote) {
+                        OutlinedCard(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                        ) {
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Slide Clicker & Trackpad", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = { ConnectionHub.activeClient?.sendRemoteInput("SLIDE_PREV") },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) { Text("Prev") }
+                                    Button(
+                                        onClick = { ConnectionHub.activeClient?.sendRemoteInput("SLIDE_NEXT") },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) { Text("Next") }
+                                    OutlinedButton(
+                                        onClick = { ConnectionHub.activeClient?.sendRemoteInput("SLIDE_START") },
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) { Text("Start") }
+                                    OutlinedButton(
+                                        onClick = { ConnectionHub.activeClient?.sendRemoteInput("SLIDE_ESC") },
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) { Text("Esc") }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(120.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(MaterialTheme.colorScheme.surface)
+                                        .pointerInput(Unit) {
+                                            detectTapGestures(
+                                                onTap = { ConnectionHub.activeClient?.sendRemoteInput("MOUSE_CLICK") }
+                                            )
+                                        }
+                                        .pointerInput(Unit) {
+                                            detectDragGestures { change, dragAmount ->
+                                                change.consume()
+                                                ConnectionHub.activeClient?.sendRemoteInput(
+                                                    "MOUSE_MOVE",
+                                                    dx = dragAmount.x.toDouble() * 1.4,
+                                                    dy = dragAmount.y.toDouble() * 1.4
+                                                )
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "Drag to move Mac cursor • Tap to click",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 

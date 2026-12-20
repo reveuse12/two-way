@@ -167,6 +167,9 @@ final class LandingViewModel: ObservableObject {
     @Published var launchAtLogin: Bool = false
     @Published var dropTargetedDeviceId: String? = nil
     @Published var isMenuDropTargeted: Bool = false
+    @Published var showSmsComposer: Bool = false
+    @Published var smsPhoneNumber: String = ""
+    @Published var smsMessage: String = ""
 
     private let identityStore = IdentityStore()
     private var cancellables = Set<AnyCancellable>()
@@ -420,6 +423,24 @@ private struct MenuBarPopoverView: View {
                         .controlSize(.small)
                 }
 
+                HStack(spacing: 6) {
+                    Button("Normal") { server.sendDeviceControl("RING_NORMAL") }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                    Button("Vibrate") { server.sendDeviceControl("RING_VIBRATE") }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                    Button("Silent") { server.sendDeviceControl("RING_SILENT") }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                    Button("Vol -") { server.sendDeviceControl("VOL_DOWN") }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                    Button("Vol +") { server.sendDeviceControl("VOL_UP") }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                    Button(server.quietModeEnabled ? "Quiet On" : "Quiet") {
+                        server.quietModeEnabled.toggle()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
                 // Mini Drop Zone
                 Text(vm.isMenuDropTargeted ? "Drop files to send!" : "Drag & drop files here to send")
                     .font(.caption2)
@@ -622,14 +643,32 @@ struct LandingView: View {
                                 .fill(media.isPlaying ? Color.green : Color.secondary)
                                 .frame(width: 5, height: 5)
                         }
-                        Text(media.title)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                        if !media.artist.isEmpty {
-                            Text(media.artist)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                        HStack(spacing: 8) {
+                            if let b64 = media.artworkBase64,
+                               let imgData = Data(base64Encoded: b64),
+                               let art = NSImage(data: imgData) {
+                                Image(nsImage: art)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fill)
+                                    .frame(width: 34, height: 34)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(media.title)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                if !media.artist.isEmpty {
+                                    Text(media.artist)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        if let dur = media.durationMs, dur > 0 {
+                            ProgressView(value: min(1.0, max(0.0, Double(media.positionMs) / Double(dur))))
+                                .progressViewStyle(.linear)
+                                .tint(.green)
                         }
                         HStack(spacing: 12) {
                             Button { server.sendMediaCommand(.previous) } label: {
@@ -914,6 +953,63 @@ struct LandingView: View {
                         )
                     )
                 }
+
+                // Phone Controls & Quick SMS Card
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("Phone Controls", systemImage: "slider.horizontal.3")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button(vm.showSmsComposer ? "Hide SMS" : "Quick SMS") {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                                vm.showSmsComposer.toggle()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    HStack(spacing: 6) {
+                        Button("Ring") { server.sendDeviceControl("RING_NORMAL") }
+                            .buttonStyle(.bordered).controlSize(.small)
+                        Button("Vibrate") { server.sendDeviceControl("RING_VIBRATE") }
+                            .buttonStyle(.bordered).controlSize(.small)
+                        Button("Silent") { server.sendDeviceControl("RING_SILENT") }
+                            .buttonStyle(.bordered).controlSize(.small)
+                        Button("Vol -") { server.sendDeviceControl("VOL_DOWN") }
+                            .buttonStyle(.bordered).controlSize(.small)
+                        Button("Vol +") { server.sendDeviceControl("VOL_UP") }
+                            .buttonStyle(.bordered).controlSize(.small)
+                        Spacer()
+                        Button("Camera Snap") { server.sendDeviceControl("CAMERA_SNAP") }
+                            .buttonStyle(.bordered).controlSize(.small)
+                        Button("Screenshot") { server.sendDeviceControl("TAKE_SCREENSHOT") }
+                            .buttonStyle(.bordered).controlSize(.small)
+                    }
+
+                    if vm.showSmsComposer {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                TextField("Phone number (e.g. +1555...)", text: $vm.smsPhoneNumber)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(width: 190)
+                                TextField("Message...", text: $vm.smsMessage)
+                                    .textFieldStyle(.roundedBorder)
+                                Button("Send SMS") {
+                                    server.sendComposeSms(phoneNumber: vm.smsPhoneNumber, message: vm.smsMessage)
+                                    vm.smsMessage = ""
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(.green)
+                                .disabled(vm.smsPhoneNumber.trimmingCharacters(in: .whitespaces).isEmpty || vm.smsMessage.trimmingCharacters(in: .whitespaces).isEmpty)
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(12)
+                .background(.quaternary.opacity(0.24))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                 // Recent Phone Photos Strip
                 VStack(alignment: .leading, spacing: 8) {
@@ -1350,6 +1446,10 @@ struct LandingView: View {
                 Toggle("Phone Battery Alerts (<= 15% & 100%)", isOn: Binding(
                     get: { vm.server.batteryAlertsEnabled },
                     set: { vm.server.batteryAlertsEnabled = $0 }
+                ))
+                Toggle("Quiet Mode (Mute notification popups)", isOn: Binding(
+                    get: { vm.server.quietModeEnabled },
+                    set: { vm.server.quietModeEnabled = $0 }
                 ))
                 HStack {
                     Text("App Updates")

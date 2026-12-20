@@ -3,6 +3,7 @@ import Network
 @preconcurrency import Security
 import CryptoKit
 import AppKit
+import CoreGraphics
 import UniformTypeIdentifiers
 
 public struct PairedDeviceRecord: Codable, Identifiable, Sendable {
@@ -134,6 +135,15 @@ public final class LocalServer: ObservableObject {
     @Published public var batteryAlertsEnabled: Bool = true {
         didSet { UserDefaults.standard.set(batteryAlertsEnabled, forKey: "twoway.batteryAlertsEnabled") }
     }
+    @Published public var quietModeEnabled: Bool = false {
+        didSet { UserDefaults.standard.set(quietModeEnabled, forKey: "twoway.quietModeEnabled") }
+    }
+
+    public var isQuietModeActive: Bool {
+        quietModeEnabled || NSWorkspace.shared.runningApplications.contains {
+            $0.bundleIdentifier == "com.apple.ScreenSharing"
+        }
+    }
 
     public var maxConnectedPhones: Int = 1 // 1 on Free tier, 2 on TwoWay Pro
     public var activePairingSession: PairingSession?
@@ -189,6 +199,9 @@ public final class LocalServer: ObservableObject {
         self.persistTrustedTokens = persistTrustedTokens
         if UserDefaults.standard.object(forKey: "twoway.batteryAlertsEnabled") != nil {
             self.batteryAlertsEnabled = UserDefaults.standard.bool(forKey: "twoway.batteryAlertsEnabled")
+        }
+        if UserDefaults.standard.object(forKey: "twoway.quietModeEnabled") != nil {
+            self.quietModeEnabled = UserDefaults.standard.bool(forKey: "twoway.quietModeEnabled")
         }
         if persistTrustedTokens {
             self.trustedDeviceTokens = Self.loadTrustedTokens()
@@ -398,6 +411,21 @@ public final class LocalServer: ObservableObject {
         sendEnvelope(.openUrl(OpenUrlPayload(url: url.absoluteString)), on: conn)
         recordHistory("link", "Sent link to phone", url.host ?? url.absoluteString, actionURL: url)
         appendLog("Sent Open URL to Android: \(url.absoluteString)")
+    }
+
+    public func sendDeviceControl(_ command: String, to deviceId: String? = nil) {
+        guard let conn = targetConnection(for: deviceId) else { return }
+        sendEnvelope(.deviceControl(DeviceControlPayload(command: command)), on: conn)
+        appendLog("Sent DeviceControl: \(command)")
+    }
+
+    public func sendComposeSms(phoneNumber: String, message: String, to deviceId: String? = nil) {
+        let num = phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        let msg = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !num.isEmpty, !msg.isEmpty, let conn = targetConnection(for: deviceId) else { return }
+        sendEnvelope(.composeSms(ComposeSmsPayload(phoneNumber: num, message: msg)), on: conn)
+        recordHistory("notification", "SMS to \(num)", msg)
+        appendLog("Sent ComposeSMS to \(num)")
     }
 
     public func sendCallAction(callId: String, action: CallActionPayload.Action, to deviceId: String? = nil) {
@@ -758,7 +786,7 @@ public final class LocalServer: ObservableObject {
             }
         }
         if let transferId = bulkStreamTransferIds.removeValue(forKey: id) {
-            activeWriters.removeValue(forKey: transferId)?.abort()
+            activeWriters.removeValue(forKey: transferId)?.abort(keepPartial: true)
             bulkConnections.removeValue(forKey: transferId)
         }
         if let primary = primaryControlConnection, ObjectIdentifier(primary) == id {
@@ -827,7 +855,14 @@ public final class LocalServer: ObservableObject {
             connectedClients = controlConnections.count
             bulkStreamTransferIds[connId] = transferId
             bulkConnections[transferId] = connection
-            sendText("BULK_READY:\(transferId)", on: connection)
+            let resumeOffset = activeWriters[transferId]?.resumeOffset ?? 0
+            if resumeOffset > 0 {
+                updateTransferProgress(id: transferId, bytesTransferred: resumeOffset, statusText: "Resuming...")
+                sendText("BULK_READY:\(transferId):\(resumeOffset)", on: connection)
+                appendLog("Resuming incoming \(transferId) from byte \(resumeOffset)")
+            } else {
+                sendText("BULK_READY:\(transferId)", on: connection)
+            }
             return
         }
 
@@ -1090,9 +1125,49 @@ public final class LocalServer: ObservableObject {
             recentPhotos = resp.photos
             appendLog("Received \(resp.photos.count) recent phone photos (permissionRequired=\(resp.permissionRequired))")
 
+        case .remoteInput(let remote):
+            handleRemoteInput(remote)
+
         default:
             break
         }
+    }
+
+    private func handleRemoteInput(_ remote: RemoteInputPayload) {
+        switch remote.action {
+        case "LOCK_MAC":
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+            proc.arguments = ["displaysleepnow"]
+            try? proc.run()
+            recordHistory("device", "Locked Mac from phone")
+            appendLog("Executed LOCK_MAC from phone")
+        case "SLIDE_NEXT":
+            postKeyEvent(virtualKey: 124)
+        case "SLIDE_PREV":
+            postKeyEvent(virtualKey: 123)
+        case "SLIDE_START":
+            postKeyEvent(virtualKey: 36)
+        case "SLIDE_ESC":
+            postKeyEvent(virtualKey: 53)
+        case "MOUSE_MOVE":
+            let dx = remote.dx ?? 0
+            let dy = remote.dy ?? 0
+            let current = CGEvent(source: nil)?.location ?? .zero
+            let next = CGPoint(x: current.x + dx, y: current.y + dy)
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: next, mouseButton: .left)?.post(tap: .cghidEventTap)
+        case "MOUSE_CLICK":
+            let current = CGEvent(source: nil)?.location ?? .zero
+            CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: current, mouseButton: .left)?.post(tap: .cghidEventTap)
+            CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: current, mouseButton: .left)?.post(tap: .cghidEventTap)
+        default:
+            break
+        }
+    }
+
+    private func postKeyEvent(virtualKey: CGKeyCode) {
+        CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: true)?.post(tap: .cghidEventTap)
+        CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: false)?.post(tap: .cghidEventTap)
     }
 
     private func completeHelloHandshake(
@@ -1152,7 +1227,9 @@ public final class LocalServer: ObservableObject {
                 if cachedURL == nil && !event.iconHash.isEmpty {
                     self.sendEnvelope(.iconRequest(IconRequestPayload(packageName: event.packageName, iconHash: event.iconHash)), on: connection)
                 }
-                self.notificationManager.present(stamped, iconURL: cachedURL)
+                if !self.isQuietModeActive {
+                    self.notificationManager.present(stamped, iconURL: cachedURL)
+                }
             }
         }
     }

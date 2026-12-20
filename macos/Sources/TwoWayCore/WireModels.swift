@@ -46,6 +46,9 @@ public enum WirePayload: Codable, Sendable {
     case recentPhotosRequest(RecentPhotosRequestPayload)
     case recentPhotosResponse(RecentPhotosResponsePayload)
     case pullPhotoRequest(PullPhotoRequestPayload)
+    case deviceControl(DeviceControlPayload)
+    case composeSms(ComposeSmsPayload)
+    case remoteInput(RemoteInputPayload)
 }
 
 public struct PingPayload: Codable, Sendable {
@@ -271,19 +274,25 @@ public struct MediaControlPayload: Codable, Sendable {
     public let artist: String
     public let isPlaying: Bool
     public let positionMs: Int64
+    public let durationMs: Int64?
+    public let artworkBase64: String?
 
     public init(
         command: Command = .state,
         title: String = "",
         artist: String = "",
         isPlaying: Bool = false,
-        positionMs: Int64 = 0
+        positionMs: Int64 = 0,
+        durationMs: Int64? = nil,
+        artworkBase64: String? = nil
     ) {
         self.command = command
         self.title = title
         self.artist = artist
         self.isPlaying = isPlaying
         self.positionMs = positionMs
+        self.durationMs = durationMs
+        self.artworkBase64 = artworkBase64
     }
 }
 
@@ -476,5 +485,32 @@ public struct PullPhotoRequestPayload: Codable, Sendable {
     public let photoId: String
     public init(photoId: String) {
         self.photoId = photoId
+    }
+}
+
+public struct DeviceControlPayload: Codable, Sendable {
+    public let command: String
+    public init(command: String) {
+        self.command = command
+    }
+}
+
+public struct ComposeSmsPayload: Codable, Sendable {
+    public let phoneNumber: String
+    public let message: String
+    public init(phoneNumber: String, message: String) {
+        self.phoneNumber = phoneNumber
+        self.message = message
+    }
+}
+
+public struct RemoteInputPayload: Codable, Sendable {
+    public let action: String
+    public let dx: Double?
+    public let dy: Double?
+    public init(action: String, dx: Double? = nil, dy: Double? = nil) {
+        self.action = action
+        self.dx = dx
+        self.dy = dy
     }
 }

@@ -140,7 +140,9 @@ object WireCodec {
         title: String,
         artist: String,
         isPlaying: Boolean,
-        positionMs: Long = 0
+        positionMs: Long = 0,
+        durationMs: Long? = null,
+        artworkBase64: String? = null
     ): String {
         val obj = JSONObject().apply {
             put("command", "STATE")
@@ -148,8 +150,19 @@ object WireCodec {
             put("artist", artist)
             put("isPlaying", isPlaying)
             put("positionMs", positionMs)
+            if (durationMs != null && durationMs > 0) put("durationMs", durationMs)
+            if (!artworkBase64.isNullOrEmpty()) put("artworkBase64", artworkBase64)
         }
         return encodeEnvelope(sequenceId, "media", obj)
+    }
+
+    fun remoteInput(sequenceId: Long, action: String, dx: Double = 0.0, dy: Double = 0.0): String {
+        val obj = JSONObject().apply {
+            put("action", action)
+            if (dx != 0.0) put("dx", dx)
+            if (dy != 0.0) put("dy", dy)
+        }
+        return encodeEnvelope(sequenceId, "remoteInput", obj)
     }
 
     fun batteryStatus(sequenceId: Long, levelPercent: Int, isCharging: Boolean, networkType: String): String {
