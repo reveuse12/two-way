@@ -511,7 +511,8 @@ class MainActivity : ComponentActivity() {
         isCellularOnlyState = caps != null &&
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
             !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+            MacDiscoveryHub.collectLocalLanAndHotspotIPv4s().isEmpty()
     }
 
     private fun sendPickedFiles(uris: List<Uri>) {

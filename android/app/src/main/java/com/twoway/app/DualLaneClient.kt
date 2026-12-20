@@ -65,6 +65,8 @@ class DualLaneClient(
     @Volatile private var isReady = false
     @Volatile private var isClosedByUser = false
     @Volatile private var authRejected = false
+
+    val isConnected: Boolean get() = isReady
     private val isConnecting = AtomicBoolean(false)
     private val reconnectAttempt = AtomicInteger(0)
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()

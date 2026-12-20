@@ -172,6 +172,7 @@ class Phase0SpikeTests {
 
         assertEquals("482910", NotificationBridgeService.extractOtpCode("Bank", "Your verification code is 482910"))
         assertNull(NotificationBridgeService.extractOtpCode("John", "Meet me at 1230 today"))
+        assertEquals("192.168.43", MacDiscoveryHub.subnetPrefix24("192.168.43.1"))
     }
 
     @Test

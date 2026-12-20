@@ -6,8 +6,17 @@ import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
 
 data class NearbyMac(
     val ip: String,
@@ -162,28 +171,38 @@ class MacDiscovery(
  */
 object MacDiscoveryHub {
     private var discovery: MacDiscovery? = null
+    private var probeScheduler: ScheduledExecutorService? = null
+    private val isProbing = AtomicBoolean(false)
     @Volatile var latestNearbyMac: NearbyMac? = null
         private set
     @Volatile var onNearbyMacChanged: ((NearbyMac?) -> Unit)? = null
 
     @Synchronized
     fun ensureStarted(context: Context) {
-        if (discovery != null) return
         val appCtx = context.applicationContext
-        val instance = MacDiscovery(
-            context = appCtx,
-            onMacFound = { mac ->
-                latestNearbyMac = mac
-                onNearbyMacChanged?.invoke(mac)
-            },
-            onDiscovered = { ip, port ->
-                if (PairedMacStore.load(appCtx) != null) {
-                    ConnectionHub.activeClient?.updateEndpoint(ip, port)
+        if (discovery == null) {
+            val instance = MacDiscovery(
+                context = appCtx,
+                onMacFound = { mac ->
+                    latestNearbyMac = mac
+                    onNearbyMacChanged?.invoke(mac)
+                },
+                onDiscovered = { ip, port ->
+                    if (PairedMacStore.load(appCtx) != null) {
+                        ConnectionHub.activeClient?.updateEndpoint(ip, port)
+                    }
                 }
-            }
-        )
-        instance.start()
-        discovery = instance
+            )
+            instance.start()
+            discovery = instance
+        }
+        if (probeScheduler == null) {
+            val sched = Executors.newSingleThreadScheduledExecutor()
+            sched.scheduleWithFixedDelay({
+                probeHotspotAndLanIfDisconnected(appCtx)
+            }, 1L, 10L, TimeUnit.SECONDS)
+            probeScheduler = sched
+        }
     }
 
     @Synchronized
@@ -195,7 +214,98 @@ object MacDiscoveryHub {
     fun stop() {
         discovery?.stop()
         discovery = null
+        probeScheduler?.shutdownNow()
+        probeScheduler = null
         latestNearbyMac = null
         onNearbyMacChanged?.invoke(null)
+    }
+
+    private fun probeHotspotAndLanIfDisconnected(context: Context) {
+        val client = ConnectionHub.activeClient
+        if (client != null && client.isConnected) return
+        val saved = PairedMacStore.load(context) ?: return
+        if (!isProbing.compareAndSet(false, true)) return
+
+        try {
+            val localAddresses = collectLocalLanAndHotspotIPv4s()
+            if (localAddresses.isEmpty()) return
+
+            val candidates = LinkedHashSet<String>()
+            for ((_, selfIp) in localAddresses) {
+                val prefix = subnetPrefix24(selfIp) ?: continue
+                for (host in 1..254) {
+                    val candidate = "$prefix.$host"
+                    if (candidate != selfIp) candidates.add(candidate)
+                }
+            }
+            if (candidates.isEmpty()) return
+
+            val pool = Executors.newFixedThreadPool(32)
+            val matchedIp = AtomicReference<String?>(null)
+            try {
+                val futures = candidates.map { ip ->
+                    pool.submit {
+                        if (matchedIp.get() != null) return@submit
+                        if (verifyPinnedEndpoint(ip, saved.port, saved.certSha256)) {
+                            matchedIp.compareAndSet(null, ip)
+                        }
+                    }
+                }
+                for (f in futures) {
+                    if (matchedIp.get() != null) break
+                    runCatching { f.get(3, TimeUnit.SECONDS) }
+                }
+            } finally {
+                pool.shutdownNow()
+            }
+
+            matchedIp.get()?.let { foundIp ->
+                ConnectionHub.activeClient?.updateEndpoint(foundIp, saved.port)
+            }
+        } finally {
+            isProbing.set(false)
+        }
+    }
+
+    internal fun subnetPrefix24(ip: String): String? {
+        val parts = ip.split(".")
+        if (parts.size != 4) return null
+        return "${parts[0]}.${parts[1]}.${parts[2]}"
+    }
+
+    internal fun collectLocalLanAndHotspotIPv4s(): List<Pair<String, String>> {
+        val result = mutableListOf<Pair<String, String>>()
+        val ifaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return result
+        while (ifaces.hasMoreElements()) {
+            val iface = ifaces.nextElement()
+            val name = iface.name.lowercase()
+            if (!iface.isUp || iface.isLoopback) continue
+            // Skip cellular data interfaces (rmnet*, ccmni*, pdp*, etc.)
+            if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("pdp")) continue
+            val addrs = iface.inetAddresses
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress && addr.isSiteLocalAddress) {
+                    addr.hostAddress?.let { result.add(name to it) }
+                }
+            }
+        }
+        return result
+    }
+
+    private fun verifyPinnedEndpoint(ip: String, port: Int, expectedSha256: String): Boolean {
+        return runCatching {
+            Socket().use { raw ->
+                raw.connect(InetSocketAddress(ip, port), 180)
+                val trustManager = PinnedLeafTrustManager(expectedSha256)
+                val sslCtx = SSLContext.getInstance("TLSv1.3")
+                sslCtx.init(null, arrayOf(trustManager), null)
+                val ssl = sslCtx.socketFactory.createSocket(raw, ip, port, true) as SSLSocket
+                ssl.soTimeout = 450
+                ssl.startHandshake()
+                ssl.close()
+                true
+            }
+        }.getOrDefault(false)
     }
 }
