@@ -215,6 +215,80 @@ struct ControlPillButton: View {
     }
 }
 
+struct CapsuleSegmentItem: Identifiable {
+    let id: String
+    let icon: String
+    let label: String?
+    let helpText: String
+    let action: () -> Void
+}
+
+struct SegmentedCapsuleBar: View {
+    let items: [CapsuleSegmentItem]
+    var selectedId: String? = nil
+    var compact: Bool = false
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(items) { item in
+                SegmentPillItemButton(
+                    item: item,
+                    isSelected: selectedId == item.id,
+                    compact: compact
+                )
+            }
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(0.05))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+}
+
+private struct SegmentPillItemButton: View {
+    let item: CapsuleSegmentItem
+    let isSelected: Bool
+    let compact: Bool
+
+    @StateObject private var hover = HoverState()
+
+    var body: some View {
+        Button(action: item.action) {
+            HStack(spacing: 4) {
+                Image(systemName: item.icon)
+                    .font(.system(size: compact ? 10.5 : 11, weight: .semibold))
+                if let label = item.label {
+                    Text(label)
+                        .font(.system(size: compact ? 10.5 : 11.5, weight: .medium))
+                }
+            }
+            .padding(.horizontal, item.label == nil ? (compact ? 8 : 10) : (compact ? 8 : 10))
+            .padding(.vertical, compact ? 5 : 6)
+            .foregroundStyle(isSelected ? TWTheme.emerald : .primary)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        isSelected
+                        ? TWTheme.emerald.opacity(0.16)
+                        : (hover.isHovered ? Color.primary.opacity(0.08) : Color.clear)
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .help(item.helpText)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                hover.isHovered = hovering
+            }
+        }
+    }
+}
+
 struct StatusBadgePill: View {
     let icon: String?
     let text: String

@@ -433,26 +433,39 @@ private struct MenuBarPopoverView: View {
                     PopoverTileButton(icon: "link", title: "Link") { vm.sendClipboardURL() }
                 }
 
-                HStack(spacing: 5) {
-                    ControlPillButton(icon: "bell.fill", title: "Ring", compact: true) {
-                        server.sendDeviceControl("RING_NORMAL")
-                    }
-                    ControlPillButton(icon: "iphone.radiowaves.left.and.right", title: "Vibe", compact: true) {
-                        server.sendDeviceControl("RING_VIBRATE")
-                    }
-                    ControlPillButton(icon: "bell.slash.fill", title: "Mute", compact: true) {
-                        server.sendDeviceControl("RING_SILENT")
-                    }
+                HStack(spacing: 8) {
+                    SegmentedCapsuleBar(
+                        items: [
+                            CapsuleSegmentItem(id: "ring", icon: "bell.fill", label: nil, helpText: "Ring Mode: Normal") {
+                                server.sendDeviceControl("RING_NORMAL")
+                            },
+                            CapsuleSegmentItem(id: "vibrate", icon: "iphone.radiowaves.left.and.right", label: nil, helpText: "Ring Mode: Vibrate") {
+                                server.sendDeviceControl("RING_VIBRATE")
+                            },
+                            CapsuleSegmentItem(id: "silent", icon: "bell.slash.fill", label: nil, helpText: "Ring Mode: Silent") {
+                                server.sendDeviceControl("RING_SILENT")
+                            }
+                        ],
+                        compact: true
+                    )
+
+                    SegmentedCapsuleBar(
+                        items: [
+                            CapsuleSegmentItem(id: "vdown", icon: "speaker.minus.fill", label: nil, helpText: "Volume Down") {
+                                server.sendDeviceControl("VOL_DOWN")
+                            },
+                            CapsuleSegmentItem(id: "vup", icon: "speaker.plus.fill", label: nil, helpText: "Volume Up") {
+                                server.sendDeviceControl("VOL_UP")
+                            }
+                        ],
+                        compact: true
+                    )
+
                     Spacer()
-                    ControlPillButton(icon: "speaker.minus.fill", title: "-", compact: true) {
-                        server.sendDeviceControl("VOL_DOWN")
-                    }
-                    ControlPillButton(icon: "speaker.plus.fill", title: "+", compact: true) {
-                        server.sendDeviceControl("VOL_UP")
-                    }
+
                     ControlPillButton(
                         icon: server.quietModeEnabled ? "moon.fill" : "moon",
-                        title: server.quietModeEnabled ? "Quiet" : "Quiet",
+                        title: "Quiet",
                         active: server.quietModeEnabled,
                         compact: true
                     ) {
@@ -1136,33 +1149,61 @@ struct LandingView: View {
                             }
                         }
 
-                        HStack(spacing: 6) {
-                            ControlPillButton(icon: "bell.fill", title: "Ring", compact: true) {
-                                server.sendDeviceControl("RING_NORMAL")
-                            }
-                            ControlPillButton(icon: "iphone.radiowaves.left.and.right", title: "Vibrate", compact: true) {
-                                server.sendDeviceControl("RING_VIBRATE")
-                            }
-                            ControlPillButton(icon: "bell.slash.fill", title: "Silent", compact: true) {
-                                server.sendDeviceControl("RING_SILENT")
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("RINGER")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                                    .tracking(0.5)
+                                SegmentedCapsuleBar(
+                                    items: [
+                                        CapsuleSegmentItem(id: "ring", icon: "bell.fill", label: "Ring", helpText: "Set phone to Ring") {
+                                            server.sendDeviceControl("RING_NORMAL")
+                                        },
+                                        CapsuleSegmentItem(id: "vibrate", icon: "iphone.radiowaves.left.and.right", label: "Vibrate", helpText: "Set phone to Vibrate") {
+                                            server.sendDeviceControl("RING_VIBRATE")
+                                        },
+                                        CapsuleSegmentItem(id: "silent", icon: "bell.slash.fill", label: "Silent", helpText: "Set phone to Silent") {
+                                            server.sendDeviceControl("RING_SILENT")
+                                        }
+                                    ]
+                                )
                             }
 
-                            Divider().frame(height: 16).padding(.horizontal, 2)
-
-                            ControlPillButton(icon: "speaker.minus.fill", title: "Vol -", compact: true) {
-                                server.sendDeviceControl("VOL_DOWN")
-                            }
-                            ControlPillButton(icon: "speaker.plus.fill", title: "Vol +", compact: true) {
-                                server.sendDeviceControl("VOL_UP")
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("VOLUME")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                                    .tracking(0.5)
+                                SegmentedCapsuleBar(
+                                    items: [
+                                        CapsuleSegmentItem(id: "vdown", icon: "speaker.minus.fill", label: nil, helpText: "Volume Down") {
+                                            server.sendDeviceControl("VOL_DOWN")
+                                        },
+                                        CapsuleSegmentItem(id: "vup", icon: "speaker.plus.fill", label: nil, helpText: "Volume Up") {
+                                            server.sendDeviceControl("VOL_UP")
+                                        }
+                                    ]
+                                )
                             }
 
                             Spacer()
 
-                            ControlPillButton(icon: "camera.fill", title: "Snap", compact: true) {
-                                server.sendDeviceControl("CAMERA_SNAP")
-                            }
-                            ControlPillButton(icon: "camera.viewfinder", title: "Screenshot", compact: true) {
-                                server.sendDeviceControl("TAKE_SCREENSHOT")
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("CAPTURE")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .foregroundStyle(.secondary)
+                                    .tracking(0.5)
+                                SegmentedCapsuleBar(
+                                    items: [
+                                        CapsuleSegmentItem(id: "snap", icon: "camera.fill", label: "Snap", helpText: "Open camera on phone") {
+                                            server.sendDeviceControl("CAMERA_SNAP")
+                                        },
+                                        CapsuleSegmentItem(id: "shot", icon: "camera.viewfinder", label: "Shot", helpText: "Take screenshot on phone") {
+                                            server.sendDeviceControl("TAKE_SCREENSHOT")
+                                        }
+                                    ]
+                                )
                             }
                         }
 
