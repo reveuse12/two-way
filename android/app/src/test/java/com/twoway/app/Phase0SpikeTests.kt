@@ -216,6 +216,26 @@ class Phase0SpikeTests {
         assertEquals("screenMirrorState", parsedMirror?.first)
         assertEquals(true, parsedMirror?.second?.getBoolean("isActive"))
         assertEquals(540, parsedMirror?.second?.getInt("width"))
+
+        // 5) Mirror input & failure/error paths
+        val tapJson = """{"sequenceId":15,"payload":{"mirrorInput":{"_0":{"action":"TAP","x":0.25,"y":0.75}}}}"""
+        val parsedTap = WireCodec.parsePayloadType(tapJson)
+        assertEquals("mirrorInput", parsedTap?.first)
+        assertEquals("TAP", parsedTap?.second?.getString("action"))
+        assertEquals(0.25, parsedTap?.second?.getDouble("x") ?: -1.0, 0.001)
+
+        val swipeJson = """{"sequenceId":16,"payload":{"mirrorInput":{"_0":{"action":"SWIPE","x":0.1,"y":0.9,"x2":0.1,"y2":0.2,"durationMs":220}}}}"""
+        val parsedSwipe = WireCodec.parsePayloadType(swipeJson)
+        assertEquals("SWIPE", parsedSwipe?.second?.getString("action"))
+        assertEquals(220, parsedSwipe?.second?.getInt("durationMs"))
+
+        val errMirrorJson = WireCodec.screenMirrorState(17, isActive = false, message = "Capture permission denied")
+        val parsedErrMirror = WireCodec.parsePayloadType(errMirrorJson)
+        assertEquals(false, parsedErrMirror?.second?.getBoolean("isActive"))
+        assertEquals("Capture permission denied", parsedErrMirror?.second?.getString("message"))
+
+        assertNull(AppUpdateChecker.parseLatestRelease("[]", "1.0.1-alpha", 0L))
+        assertNull(AppUpdateChecker.parseLatestRelease("not-json", "1.0.1-alpha", 0L))
     }
 
     @Test

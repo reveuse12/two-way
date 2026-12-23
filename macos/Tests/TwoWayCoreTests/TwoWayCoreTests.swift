@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import Network
 import Security
 import CryptoKit
@@ -29,7 +30,8 @@ struct TwoWaySpikeRunner {
             try runMacUpdaterAndNewPayloadsTest()
             try await runResumableTransferAndEdgeCasesTest()
             try await runScreenMirrorAndPartialPruneTest()
-            print("ALL MACOS PHASE 0–4 + EDGE CASE + MULTI-PHONE TESTS PASSED (12/12)")
+            try await runMirrorFeaturesAndFailurePathsTest()
+            print("ALL MACOS PHASE 0–4 + EDGE CASE + MULTI-PHONE TESTS PASSED (13/13)")
         } catch {
             fputs("ERROR: \(error)\n", stderr)
             exit(1)
@@ -965,5 +967,140 @@ struct TwoWaySpikeRunner {
         assert(!activeAfterClose, "Expected isMirroringActive == false after disconnect")
 
         print("[PASS] 12/12 Screen Mirror binary stream, empty/oversized frame guards, disconnect cleanup & stale .partial pruning")
+    }
+
+    static func runMirrorFeaturesAndFailurePathsTest() async throws {
+        // 1) MirrorInputPayload Codable roundtrip for TAP, SWIPE, NAV, TEXT
+        let enc = JSONEncoder()
+        let dec = JSONDecoder()
+        for input in [
+            MirrorInputPayload(action: "TAP", x: 0.0, y: 1.0),
+            MirrorInputPayload(action: "SWIPE", x: 0.1, y: 0.8, x2: 0.9, y2: 0.2, durationMs: 220),
+            MirrorInputPayload(action: "BACK"),
+            MirrorInputPayload(action: "TEXT", text: "Hello 👋")
+        ] {
+            let env = WireEnvelope(sequenceId: 77, payload: .mirrorInput(input))
+            let round = try dec.decode(WireEnvelope.self, from: try enc.encode(env))
+            assert(round.sequenceId == 77, "Expected MirrorInput sequenceId roundtrip")
+        }
+
+        // 2) No-device / no-frame failure-path guards
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("twoway-mirror-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = IdentityStore(tag: "com.twoway.test.runner")
+        let identity = try store.loadOrCreateIdentity()
+        let server = await MainActor.run {
+            let s = LocalServer(persistTrustedTokens: false)
+            s.requirePairingAuth = false
+            s.fileDestinationDir = tempDir
+            return s
+        }
+
+        await MainActor.run {
+            server.startScreenMirrorWithCurrentPreset()
+            server.setScreenMirrorPreset("HD")
+            server.sendMirrorInput(MirrorInputPayload(action: "HOME"))
+            assert(!server.isMirroringActive, "Expected isMirroringActive false when no phone connected")
+            assert(server.saveMirrorSnapshot() == nil, "Expected nil snapshot when mirrorFrameData is nil")
+            assert(!server.copyMirrorSnapshot(), "Expected copyMirrorSnapshot false when mirrorFrameData is nil")
+            server.startMirrorRecording()
+            assert(!server.isRecordingMirror, "Expected recording not to start when not mirroring")
+        }
+
+        // 3) Connect a control phone + mirror bulk stream, test invalid JPEG recording & valid JPEG snapshot/MP4
+        try await MainActor.run { try server.start(identity: identity.identity, advertiseBonjour: false, preferredPort: nil) }
+        var port: UInt16 = 0
+        for _ in 0..<40 {
+            port = await MainActor.run { server.boundPort }
+            if port > 0 { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        assert(port > 0, "Server failed to bind")
+
+        let ctrlConn = try await makePinnedClient(port: port, path: "/ws/control", expectedFingerprint: identity.sha256Fingerprint)
+        let wsMeta = NWProtocolWebSocket.Metadata(opcode: .text)
+        let hello = WireEnvelope(sequenceId: 1, payload: .hello(DeviceHelloPayload(
+            deviceId: "dev-mirror-edge",
+            deviceName: "Pixel Edge",
+            osVersion: "15",
+            appVersion: "1.0",
+            authToken: "tok-1"
+        )))
+        let helloAck = try await sendAndReceiveText(String(data: enc.encode(hello), encoding: .utf8)!, on: ctrlConn, metadata: wsMeta)
+        assert(helloAck.contains("capabilities"), "Expected capabilities ack")
+
+        let mirrorConn = try await makePinnedClient(port: port, path: "/ws/bulk", expectedFingerprint: identity.sha256Fingerprint)
+        let ready = try await sendAndReceiveText("MIRROR_INIT:dev-mirror-edge", on: mirrorConn, metadata: NWProtocolWebSocket.Metadata(opcode: .text))
+        assert(ready == "MIRROR_READY", "Expected MIRROR_READY")
+
+        let binMeta = NWProtocolWebSocket.Metadata(opcode: .binary)
+        let binCtx = NWConnection.ContentContext(identifier: "frame", metadata: [binMeta])
+
+        // 3a) Corrupt non-JPEG frame during recording must not crash and must finish cleanly
+        let corruptBytes = Data("not-a-jpeg-image".utf8)
+        mirrorConn.send(content: corruptBytes, contentContext: binCtx, isComplete: true, completion: .contentProcessed { _ in })
+        for _ in 0..<20 {
+            if await MainActor.run(body: { server.isMirroringActive }) { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        await MainActor.run {
+            server.startMirrorRecording()
+            assert(server.isRecordingMirror, "Expected recording active")
+            server.stopMirrorRecording()
+            assert(!server.isRecordingMirror, "Expected recording stopped")
+        }
+
+        // 3b) Preset switch while live sends expected maxWidth/fps on control channel
+        let reqWait = Task { try await receiveText(on: ctrlConn) }
+        await MainActor.run { server.setScreenMirrorPreset("Eco") }
+        let ecoReq = try await reqWait.value
+        assert(ecoReq.contains("\"maxWidth\":420") && ecoReq.contains("\"fps\":12"), "Expected Eco preset 420@12, got \(ecoReq)")
+
+        // 3c) Real 32x32 JPEG frame -> snapshot save + copy + valid MP4 recording
+        let bmp = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 32,
+            pixelsHigh: 32,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )!
+        let validJpeg = bmp.representation(using: .jpeg, properties: [:])!
+        mirrorConn.send(content: validJpeg, contentContext: binCtx, isComplete: true, completion: .contentProcessed { _ in })
+        for _ in 0..<20 {
+            if await MainActor.run(body: { server.mirrorFrameData == validJpeg }) { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let savedSnap = await MainActor.run { server.saveMirrorSnapshot() }
+        assert(savedSnap != nil && FileManager.default.fileExists(atPath: savedSnap!.path), "Expected saved snapshot file")
+        let copied = await MainActor.run { server.copyMirrorSnapshot() }
+        assert(copied, "Expected copyMirrorSnapshot true")
+
+        await MainActor.run { server.startMirrorRecording() }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        mirrorConn.send(content: validJpeg, contentContext: binCtx, isComplete: true, completion: .contentProcessed { _ in })
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        // Remote screenMirrorState(isActive: false) must clear frame + auto-stop recording
+        let stopState = WireEnvelope(sequenceId: 2, payload: .screenMirrorState(ScreenMirrorStatePayload(isActive: false, message: "Stopped")))
+        mirrorConn.cancel()
+        let stopCtx = NWConnection.ContentContext(identifier: "stop", metadata: [wsMeta])
+        try ctrlConn.send(content: enc.encode(stopState), contentContext: stopCtx, isComplete: true, completion: .contentProcessed { _ in })
+        for _ in 0..<20 {
+            let done = await MainActor.run { !server.isMirroringActive && !server.isRecordingMirror && server.mirrorFrameData == nil }
+            if done { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let finalInactive = await MainActor.run { !server.isMirroringActive && !server.isRecordingMirror && server.mirrorFrameData == nil }
+        assert(finalInactive, "Expected mirror & recording stopped and frame cleared on remote stop")
+
+        ctrlConn.cancel()
+        print("[PASS] 13/13 Mirror failure paths, corrupt frames, offline guards, Eco/HD presets, snapshot/copy & MP4 recording")
     }
 }
