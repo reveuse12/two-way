@@ -143,6 +143,9 @@ public final class LocalServer: ObservableObject {
     @Published public private(set) var isMirroringActive: Bool = false
     @Published public private(set) var mirrorFrameData: Data? = nil
     @Published public private(set) var mirrorStatusText: String = ""
+    @Published public private(set) var isRecordingMirror: Bool = false
+    @Published public var mirrorQualityPreset: String = "Balanced"
+    private var mirrorRecorder: MirrorVideoRecorder?
 
     public var isQuietModeActive: Bool {
         quietModeEnabled || NSWorkspace.shared.runningApplications.contains {
@@ -442,18 +445,115 @@ public final class LocalServer: ObservableObject {
 
     public func startScreenMirror(maxWidth: Int = 540, fps: Int = 15, to deviceId: String? = nil) {
         guard let conn = targetConnection(for: deviceId) else { return }
-        mirrorStatusText = "Requesting screen capture on phone..."
+        mirrorStatusText = isMirroringActive ? "Updating quality..." : "Requesting screen capture on phone..."
         sendEnvelope(.screenMirrorRequest(ScreenMirrorRequestPayload(action: "START", maxWidth: maxWidth, fps: fps)), on: conn)
-        appendLog("Requested Screen Mirror START")
+        appendLog("Requested Screen Mirror START (\(maxWidth)px @ \(fps)fps)")
+    }
+
+    public func setScreenMirrorPreset(_ preset: String, to deviceId: String? = nil) {
+        mirrorQualityPreset = preset
+        let (maxWidth, fps): (Int, Int) = {
+            switch preset {
+            case "Eco": return (420, 12)
+            case "HD": return (720, 24)
+            default: return (540, 15)
+            }
+        }()
+        if isMirroringActive {
+            startScreenMirror(maxWidth: maxWidth, fps: fps, to: deviceId)
+        }
+    }
+
+    public func startScreenMirrorWithCurrentPreset(to deviceId: String? = nil) {
+        let (maxWidth, fps): (Int, Int) = {
+            switch mirrorQualityPreset {
+            case "Eco": return (420, 12)
+            case "HD": return (720, 24)
+            default: return (540, 15)
+            }
+        }()
+        startScreenMirror(maxWidth: maxWidth, fps: fps, to: deviceId)
     }
 
     public func stopScreenMirror(to deviceId: String? = nil) {
         isMirroringActive = false
         mirrorStatusText = ""
+        stopMirrorRecording()
         if let conn = targetConnection(for: deviceId) {
             sendEnvelope(.screenMirrorRequest(ScreenMirrorRequestPayload(action: "STOP")), on: conn)
         }
         appendLog("Stopped Screen Mirror")
+    }
+
+    public func sendMirrorInput(_ input: MirrorInputPayload, to deviceId: String? = nil) {
+        guard let conn = targetConnection(for: deviceId) else { return }
+        sendEnvelope(.mirrorInput(input), on: conn)
+    }
+
+    @discardableResult
+    public func saveMirrorSnapshot() -> URL? {
+        guard let data = mirrorFrameData else { return nil }
+        let dir = fileDestinationDir ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("TwoWay", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let outURL = dir.appendingPathComponent("Mirror-\(formatter.string(from: Date())).jpg")
+        do {
+            try data.write(to: outURL)
+            recordHistory("file", "Mirror Snapshot Saved", outURL.lastPathComponent, actionURL: outURL)
+            appendLog("Saved Mirror snapshot: \(outURL.lastPathComponent)")
+            return outURL
+        } catch {
+            appendLog("Failed saving Mirror snapshot: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func copyMirrorSnapshot() -> Bool {
+        guard let data = mirrorFrameData, let image = NSImage(data: data) else { return false }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([image])
+        appendLog("Copied Mirror snapshot to Mac clipboard")
+        return true
+    }
+
+    public func startMirrorRecording() {
+        guard isMirroringActive, !isRecordingMirror else { return }
+        let dir = fileDestinationDir ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("TwoWay", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let outURL = dir.appendingPathComponent("Mirror-\(formatter.string(from: Date())).mp4")
+        let recorder = MirrorVideoRecorder(outputURL: outURL)
+        mirrorRecorder = recorder
+        isRecordingMirror = true
+        if let frame = mirrorFrameData {
+            recorder.appendJPEG(frame)
+        }
+        appendLog("Started Mirror recording -> \(outURL.lastPathComponent)")
+    }
+
+    public func stopMirrorRecording() {
+        guard let recorder = mirrorRecorder else {
+            isRecordingMirror = false
+            return
+        }
+        mirrorRecorder = nil
+        isRecordingMirror = false
+        recorder.finish { [weak self] url in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let url {
+                    self.recordHistory("file", "Mirror Recording Saved", url.lastPathComponent, actionURL: url)
+                    self.appendLog("Saved Mirror recording: \(url.lastPathComponent)")
+                } else {
+                    self.appendLog("Mirror recording finished with no frames")
+                }
+            }
+        }
     }
 
     public func sendComposeSms(phoneNumber: String, message: String, to deviceId: String? = nil) {
@@ -1190,6 +1290,7 @@ public final class LocalServer: ObservableObject {
             mirrorStatusText = state.message
             if !state.isActive {
                 mirrorFrameData = nil
+                stopMirrorRecording()
             }
             appendLog("Screen Mirror state: active=\(state.isActive) \(state.message)")
 
@@ -1306,6 +1407,7 @@ public final class LocalServer: ObservableObject {
             if !data.isEmpty && data.count <= 4 * 1024 * 1024 {
                 mirrorFrameData = data
                 isMirroringActive = true
+                mirrorRecorder?.appendJPEG(data)
             }
             return
         }

@@ -51,6 +51,7 @@ public enum WirePayload: Codable, Sendable {
     case remoteInput(RemoteInputPayload)
     case screenMirrorRequest(ScreenMirrorRequestPayload)
     case screenMirrorState(ScreenMirrorStatePayload)
+    case mirrorInput(MirrorInputPayload)
 }
 
 public struct PingPayload: Codable, Sendable {
@@ -538,5 +539,33 @@ public struct ScreenMirrorStatePayload: Codable, Sendable {
         self.width = width
         self.height = height
         self.message = message
+    }
+}
+
+public struct MirrorInputPayload: Codable, Sendable {
+    public let action: String
+    public let x: Double?
+    public let y: Double?
+    public let x2: Double?
+    public let y2: Double?
+    public let durationMs: Int?
+    public let text: String?
+
+    public init(
+        action: String,
+        x: Double? = nil,
+        y: Double? = nil,
+        x2: Double? = nil,
+        y2: Double? = nil,
+        durationMs: Int? = nil,
+        text: String? = nil
+    ) {
+        self.action = action
+        self.x = x
+        self.y = y
+        self.x2 = x2
+        self.y2 = y2
+        self.durationMs = durationMs
+        self.text = text
     }
 }

@@ -129,6 +129,7 @@ class MainActivity : ComponentActivity() {
     private var hasBatteryUnrestrictedState by mutableStateOf(false)
     private var hasSmsPermissionState by mutableStateOf(false)
     private var hasDndPolicyState by mutableStateOf(false)
+    private var hasRemoteTouchState by mutableStateOf(false)
     private var isPairedState by mutableStateOf(false)
     private var isAuthExpiredState by mutableStateOf(false)
     private var pairedHostState by mutableStateOf("")
@@ -296,6 +297,10 @@ class MainActivity : ComponentActivity() {
                     hasBatteryUnrestricted = hasBatteryUnrestrictedState,
                     hasSmsPermission = hasSmsPermissionState,
                     hasDndPolicy = hasDndPolicyState,
+                    hasRemoteTouch = hasRemoteTouchState,
+                    onOpenAccessibilitySettings = {
+                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    },
                     nearbyMac = nearbyMacState,
                     pendingPinCode = pendingPinCodeState,
                     pendingPinHost = pendingPinHostState,
@@ -537,6 +542,7 @@ class MainActivity : ComponentActivity() {
             PackageManager.PERMISSION_GRANTED
         val nm = getSystemService(NOTIFICATION_SERVICE) as? android.app.NotificationManager
         hasDndPolicyState = nm?.isNotificationPolicyAccessGranted == true
+        hasRemoteTouchState = MirrorControlAccessibilityService.instance != null
         val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
         val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
         isCellularOnlyState = caps != null &&
@@ -586,6 +592,8 @@ fun TwoWayLandingPage(
     hasBatteryUnrestricted: Boolean,
     hasSmsPermission: Boolean,
     hasDndPolicy: Boolean,
+    hasRemoteTouch: Boolean,
+    onOpenAccessibilitySettings: () -> Unit,
     nearbyMac: NearbyMac?,
     pendingPinCode: String,
     pendingPinHost: String,
@@ -832,6 +840,7 @@ fun TwoWayLandingPage(
                             SetupRow("Show Alerts", hasPostNotifications, onRequestPostNotifications)
                             SetupRow("Direct SMS from Mac", hasSmsPermission, onRequestSmsPermission)
                             SetupRow("Do Not Disturb (Silent Mode)", hasDndPolicy, onOpenDndSettings)
+                            SetupRow("Remote Touch Control (Mirror)", hasRemoteTouch, onOpenAccessibilitySettings)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(
                                     onClick = onOpenBatterySettings,

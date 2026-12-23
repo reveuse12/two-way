@@ -132,6 +132,9 @@ struct TwoWayMacApp: App {
                 }
         }
         .windowStyle(.hiddenTitleBar)
+        WindowGroup("Phone Mirror", id: "mirror") {
+            MirrorPopoutWindowView(vm: viewModel, server: viewModel.server)
+        }
         MenuBarExtra {
             MenuBarPopoverView(
                 vm: viewModel,
@@ -675,6 +678,8 @@ struct LandingView: View {
     @ObservedObject var vm: LandingViewModel
     @ObservedObject var server: LocalServer
     @ObservedObject var notifications: MacNotificationManager
+    @Environment(\.openWindow) private var openWindow
+    @StateObject private var mirrorUIState = MirrorUIState()
 
     private var tabSubtitle: String {
         switch vm.selectedTab {
@@ -1173,7 +1178,7 @@ struct LandingView: View {
                                     if server.isMirroringActive {
                                         server.stopScreenMirror()
                                     } else {
-                                        server.startScreenMirror()
+                                        server.startScreenMirrorWithCurrentPreset()
                                     }
                                 }
                                 ControlPillButton(
@@ -1234,55 +1239,14 @@ struct LandingView: View {
                 }
 
                 if server.isMirroringActive || server.mirrorFrameData != nil || !server.mirrorStatusText.isEmpty {
-                    GlassCard(cornerRadius: 14, padding: 14, highlighted: server.isMirroringActive) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Label("Phone Screen Mirror", systemImage: "iphone.radiowaves.left.and.right")
-                                    .font(.subheadline.weight(.semibold))
-                                if server.isMirroringActive {
-                                    StatusBadgePill(icon: "dot.radiowaves.left.and.right", text: "LIVE", tint: TWTheme.emerald)
-                                }
-                                if !server.mirrorStatusText.isEmpty {
-                                    Text(server.mirrorStatusText)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button("Stop") { server.stopScreenMirror() }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                            }
-
-                            if let data = server.mirrorFrameData, let nsImage = NSImage(data: data) {
-                                HStack {
-                                    Spacer()
-                                    Image(nsImage: nsImage)
-                                        .resizable()
-                                        .aspectRatio(contentMode: .fit)
-                                        .frame(maxHeight: 380)
-                                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                        .padding(6)
-                                        .background(Color.black.opacity(0.85))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                                .stroke(Color.white.opacity(0.14), lineWidth: 1.5)
-                                        )
-                                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                                        .shadow(color: Color.black.opacity(0.28), radius: 12, y: 6)
-                                    Spacer()
-                                }
-                            } else {
-                                HStack(spacing: 8) {
-                                    ProgressView().controlSize(.small)
-                                    Text("Waiting for screen capture approval on your phone...")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 24)
-                            }
+                    PhoneMirrorCard(
+                        server: server,
+                        uiState: mirrorUIState,
+                        isPopout: false,
+                        onPopOut: {
+                            openWindow(id: "mirror")
                         }
-                    }
+                    )
                 }
 
                 // Recent Phone Photos Strip

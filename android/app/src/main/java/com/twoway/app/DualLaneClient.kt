@@ -668,24 +668,56 @@ class DualLaneClient(
                 if (action == "START") {
                     val maxWidth = obj.optInt("maxWidth", 540)
                     val fps = obj.optInt("fps", 15)
-                    val intent = Intent(ctx, ScreenMirrorActivity::class.java).apply {
-                        putExtra(ScreenMirrorService.EXTRA_MAX_WIDTH, maxWidth)
-                        putExtra(ScreenMirrorService.EXTRA_FPS, fps)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (ScreenMirrorService.isRunning) {
+                        val updateIntent = Intent(ctx, ScreenMirrorService::class.java).apply {
+                            this.action = ScreenMirrorService.ACTION_UPDATE_QUALITY
+                            putExtra(ScreenMirrorService.EXTRA_MAX_WIDTH, maxWidth)
+                            putExtra(ScreenMirrorService.EXTRA_FPS, fps)
+                        }
+                        runCatching { ctx.startService(updateIntent) }
+                    } else {
+                        val intent = Intent(ctx, ScreenMirrorActivity::class.java).apply {
+                            putExtra(ScreenMirrorService.EXTRA_MAX_WIDTH, maxWidth)
+                            putExtra(ScreenMirrorService.EXTRA_FPS, fps)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        postActionNotification(
+                            ctx,
+                            id = 2003,
+                            title = "Start Screen Mirror",
+                            body = "Tap to mirror your phone screen to MacBook",
+                            intent = intent
+                        )
+                        runCatching { ctx.startActivity(intent) }
                     }
-                    postActionNotification(
-                        ctx,
-                        id = 2003,
-                        title = "Start Screen Mirror",
-                        body = "Tap to mirror your phone screen to MacBook",
-                        intent = intent
-                    )
-                    runCatching { ctx.startActivity(intent) }
                 } else if (action == "STOP") {
                     val stopIntent = Intent(ctx, ScreenMirrorService::class.java).apply {
                         this.action = ScreenMirrorService.ACTION_STOP
                     }
                     runCatching { ctx.startService(stopIntent) }
+                }
+            }
+            "mirrorInput" -> {
+                val svc = MirrorControlAccessibilityService.instance
+                if (svc == null) {
+                    onLog("Remote touch ignored: enable TwoWay Remote Touch in Android Accessibility Settings")
+                    return
+                }
+                val action = obj.optString("action")
+                when (action) {
+                    "TAP" -> svc.performTap(obj.optDouble("x", 0.5), obj.optDouble("y", 0.5))
+                    "SWIPE" -> svc.performSwipe(
+                        obj.optDouble("x", 0.5),
+                        obj.optDouble("y", 0.5),
+                        obj.optDouble("x2", 0.5),
+                        obj.optDouble("y2", 0.5),
+                        obj.optLong("durationMs", 240L)
+                    )
+                    "BACK", "HOME", "RECENTS" -> svc.performNav(action)
+                    "TEXT" -> {
+                        val txt = obj.optString("text")
+                        if (txt.isNotEmpty()) svc.inputText(txt)
+                    }
                 }
             }
         }
