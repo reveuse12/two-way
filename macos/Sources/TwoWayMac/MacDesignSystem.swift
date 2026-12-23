@@ -175,20 +175,23 @@ struct ControlPillButton: View {
     let title: String
     var active: Bool = false
     var compact: Bool = false
+    var fillWidth: Bool = false
     let action: () -> Void
 
     @StateObject private var hover = HoverState()
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Image(systemName: icon)
-                    .font(.system(size: compact ? 10 : 11, weight: .semibold))
+                    .font(.system(size: compact ? 10 : 11.5, weight: .semibold))
                 Text(title)
                     .font(.system(size: compact ? 11 : 12, weight: .medium))
+                    .lineLimit(1)
             }
+            .frame(maxWidth: fillWidth ? .infinity : nil)
             .padding(.horizontal, compact ? 8 : 10)
-            .padding(.vertical, compact ? 5 : 6)
+            .padding(.vertical, compact ? 5 : 7)
             .foregroundStyle(active ? TWTheme.emerald : .primary)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -227,6 +230,7 @@ struct SegmentedCapsuleBar: View {
     let items: [CapsuleSegmentItem]
     var selectedId: String? = nil
     var compact: Bool = false
+    var fillWidth: Bool = false
 
     var body: some View {
         HStack(spacing: 2) {
@@ -234,7 +238,8 @@ struct SegmentedCapsuleBar: View {
                 SegmentPillItemButton(
                     item: item,
                     isSelected: selectedId == item.id,
-                    compact: compact
+                    compact: compact,
+                    fillWidth: fillWidth
                 )
             }
         }
@@ -254,6 +259,7 @@ private struct SegmentPillItemButton: View {
     let item: CapsuleSegmentItem
     let isSelected: Bool
     let compact: Bool
+    let fillWidth: Bool
 
     @StateObject private var hover = HoverState()
 
@@ -265,8 +271,10 @@ private struct SegmentPillItemButton: View {
                 if let label = item.label {
                     Text(label)
                         .font(.system(size: compact ? 10.5 : 11.5, weight: .medium))
+                        .lineLimit(1)
                 }
             }
+            .frame(maxWidth: fillWidth ? .infinity : nil)
             .padding(.horizontal, item.label == nil ? (compact ? 8 : 10) : (compact ? 8 : 10))
             .padding(.vertical, compact ? 5 : 6)
             .foregroundStyle(isSelected ? TWTheme.emerald : .primary)

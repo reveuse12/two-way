@@ -1125,36 +1125,14 @@ struct LandingView: View {
                             Label("Phone Controls", systemImage: "slider.horizontal.3")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
-                            ControlPillButton(
-                                icon: server.isMirroringActive ? "stop.circle.fill" : "iphone.radiowaves.left.and.right",
-                                title: server.isMirroringActive ? "Stop Mirror" : "Mirror Screen",
-                                active: server.isMirroringActive,
-                                compact: true
-                            ) {
-                                if server.isMirroringActive {
-                                    server.stopScreenMirror()
-                                } else {
-                                    server.startScreenMirror()
-                                }
-                            }
-                            ControlPillButton(
-                                icon: "message.fill",
-                                title: vm.showSmsComposer ? "Hide SMS" : "Quick SMS",
-                                active: vm.showSmsComposer,
-                                compact: true
-                            ) {
-                                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                                    vm.showSmsComposer.toggle()
-                                }
+                            if server.isMirroringActive {
+                                StatusBadgePill(icon: "dot.radiowaves.left.and.right", text: "Mirroring", tint: TWTheme.emerald)
                             }
                         }
 
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("RINGER")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .foregroundStyle(.secondary)
-                                    .tracking(0.5)
+                        HStack(alignment: .top, spacing: 12) {
+                            // Left Column: Sound & Ringer
+                            VStack(alignment: .leading, spacing: 8) {
                                 SegmentedCapsuleBar(
                                     items: [
                                         CapsuleSegmentItem(id: "ring", icon: "bell.fill", label: "Ring", helpText: "Set phone to Ring") {
@@ -1166,45 +1144,56 @@ struct LandingView: View {
                                         CapsuleSegmentItem(id: "silent", icon: "bell.slash.fill", label: "Silent", helpText: "Set phone to Silent") {
                                             server.sendDeviceControl("RING_SILENT")
                                         }
-                                    ]
+                                    ],
+                                    fillWidth: true
                                 )
-                            }
 
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("VOLUME")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .foregroundStyle(.secondary)
-                                    .tracking(0.5)
                                 SegmentedCapsuleBar(
                                     items: [
-                                        CapsuleSegmentItem(id: "vdown", icon: "speaker.minus.fill", label: nil, helpText: "Volume Down") {
+                                        CapsuleSegmentItem(id: "vdown", icon: "speaker.minus.fill", label: "Vol -", helpText: "Volume Down") {
                                             server.sendDeviceControl("VOL_DOWN")
                                         },
-                                        CapsuleSegmentItem(id: "vup", icon: "speaker.plus.fill", label: nil, helpText: "Volume Up") {
+                                        CapsuleSegmentItem(id: "vup", icon: "speaker.plus.fill", label: "Vol +", helpText: "Volume Up") {
                                             server.sendDeviceControl("VOL_UP")
                                         }
-                                    ]
+                                    ],
+                                    fillWidth: true
                                 )
                             }
+                            .frame(maxWidth: .infinity)
 
-                            Spacer()
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("CAPTURE")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .foregroundStyle(.secondary)
-                                    .tracking(0.5)
-                                SegmentedCapsuleBar(
-                                    items: [
-                                        CapsuleSegmentItem(id: "snap", icon: "camera.fill", label: "Snap", helpText: "Open camera on phone") {
-                                            server.sendDeviceControl("CAMERA_SNAP")
-                                        },
-                                        CapsuleSegmentItem(id: "shot", icon: "camera.viewfinder", label: "Shot", helpText: "Take screenshot on phone") {
-                                            server.sendDeviceControl("TAKE_SCREENSHOT")
-                                        }
-                                    ]
-                                )
+                            // Right Column: 2x2 Remote Actions
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 2), spacing: 8) {
+                                ControlPillButton(
+                                    icon: server.isMirroringActive ? "stop.circle.fill" : "iphone.radiowaves.left.and.right",
+                                    title: server.isMirroringActive ? "Stop Mirror" : "Mirror Screen",
+                                    active: server.isMirroringActive,
+                                    fillWidth: true
+                                ) {
+                                    if server.isMirroringActive {
+                                        server.stopScreenMirror()
+                                    } else {
+                                        server.startScreenMirror()
+                                    }
+                                }
+                                ControlPillButton(
+                                    icon: "message.fill",
+                                    title: vm.showSmsComposer ? "Hide SMS" : "Quick SMS",
+                                    active: vm.showSmsComposer,
+                                    fillWidth: true
+                                ) {
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                                        vm.showSmsComposer.toggle()
+                                    }
+                                }
+                                ControlPillButton(icon: "camera.fill", title: "Camera Snap", fillWidth: true) {
+                                    server.sendDeviceControl("CAMERA_SNAP")
+                                }
+                                ControlPillButton(icon: "camera.viewfinder", title: "Screenshot", fillWidth: true) {
+                                    server.sendDeviceControl("TAKE_SCREENSHOT")
+                                }
                             }
+                            .frame(maxWidth: .infinity)
                         }
 
                         if vm.showSmsComposer {
