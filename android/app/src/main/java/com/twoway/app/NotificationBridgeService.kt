@@ -66,8 +66,10 @@ class NotificationBridgeService : NotificationListenerService() {
         if ((notif.flags and Notification.FLAG_ONGOING_EVENT) != 0 &&
             notif.category != Notification.CATEGORY_CALL
         ) return
+        if (notif.category == Notification.CATEGORY_TRANSPORT || notif.category == Notification.CATEGORY_PROGRESS) return
         if (!NotificationFilterStore.isNotificationsEnabled(applicationContext)) return
         val extras = notif.extras ?: Bundle()
+        if (extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0) > 0 && notif.category != Notification.CATEGORY_CALL) return
 
         val title = (extras.getCharSequence(Notification.EXTRA_TITLE)
             ?: extras.getCharSequence(Notification.EXTRA_TITLE_BIG))?.toString().orEmpty()

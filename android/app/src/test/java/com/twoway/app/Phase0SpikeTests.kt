@@ -210,6 +210,12 @@ class Phase0SpikeTests {
         assertEquals("media", parsedMedia?.first)
         assertEquals(120000L, parsedMedia?.second?.getLong("durationMs"))
         assertEquals("AQID", parsedMedia?.second?.getString("artworkBase64"))
+
+        val mirrorJson = WireCodec.screenMirrorState(14, isActive = true, width = 540, height = 1200, message = "Live (540x1200)")
+        val parsedMirror = WireCodec.parsePayloadType(mirrorJson)
+        assertEquals("screenMirrorState", parsedMirror?.first)
+        assertEquals(true, parsedMirror?.second?.getBoolean("isActive"))
+        assertEquals(540, parsedMirror?.second?.getInt("width"))
     }
 
     @Test

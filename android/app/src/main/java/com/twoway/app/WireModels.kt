@@ -165,6 +165,22 @@ object WireCodec {
         return encodeEnvelope(sequenceId, "remoteInput", obj)
     }
 
+    fun screenMirrorState(
+        sequenceId: Long,
+        isActive: Boolean,
+        width: Int = 0,
+        height: Int = 0,
+        message: String = ""
+    ): String {
+        val obj = JSONObject().apply {
+            put("isActive", isActive)
+            put("width", width)
+            put("height", height)
+            put("message", message)
+        }
+        return encodeEnvelope(sequenceId, "screenMirrorState", obj)
+    }
+
     fun batteryStatus(sequenceId: Long, levelPercent: Int, isCharging: Boolean, networkType: String): String {
         val obj = JSONObject().apply {
             put("levelPercent", levelPercent)

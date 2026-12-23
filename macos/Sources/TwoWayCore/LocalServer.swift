@@ -3,6 +3,7 @@ import Network
 @preconcurrency import Security
 import CryptoKit
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import UniformTypeIdentifiers
 
@@ -138,6 +139,10 @@ public final class LocalServer: ObservableObject {
     @Published public var quietModeEnabled: Bool = false {
         didSet { UserDefaults.standard.set(quietModeEnabled, forKey: "twoway.quietModeEnabled") }
     }
+    @Published public private(set) var hasAccessibilityPermission: Bool = AXIsProcessTrusted()
+    @Published public private(set) var isMirroringActive: Bool = false
+    @Published public private(set) var mirrorFrameData: Data? = nil
+    @Published public private(set) var mirrorStatusText: String = ""
 
     public var isQuietModeActive: Bool {
         quietModeEnabled || NSWorkspace.shared.runningApplications.contains {
@@ -170,6 +175,7 @@ public final class LocalServer: ObservableObject {
     private var incomingOffers: [String: FileOfferPayload] = [:]
     private var activeWriters: [String: IncomingFileWriter] = [:]
     private var bulkStreamTransferIds: [ObjectIdentifier: String] = [:]
+    private var mirrorConnectionIds: Set<ObjectIdentifier> = []
 
     // Outgoing file transfers (Mac -> Android)
     private var outgoingFiles: [String: URL] = [:]
@@ -236,6 +242,11 @@ public final class LocalServer: ObservableObject {
     public func start(identity: SecIdentity, advertiseBonjour: Bool = true, preferredPort: UInt16? = 8899) throws {
         stop()
         serverCertFingerprint = Self.certificateFingerprint(for: identity)
+        refreshAccessibilityPermission()
+        let dest = fileDestinationDir
+        Task.detached(priority: .utility) {
+            IncomingFileWriter.pruneStalePartials(olderThanHours: 48, destinationDir: dest)
+        }
 
         let tlsOptions = NWProtocolTLS.Options()
         let secOptions = tlsOptions.securityProtocolOptions
@@ -417,6 +428,32 @@ public final class LocalServer: ObservableObject {
         guard let conn = targetConnection(for: deviceId) else { return }
         sendEnvelope(.deviceControl(DeviceControlPayload(command: command)), on: conn)
         appendLog("Sent DeviceControl: \(command)")
+    }
+
+    public func refreshAccessibilityPermission() {
+        hasAccessibilityPermission = AXIsProcessTrusted()
+    }
+
+    public func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func startScreenMirror(maxWidth: Int = 540, fps: Int = 15, to deviceId: String? = nil) {
+        guard let conn = targetConnection(for: deviceId) else { return }
+        mirrorStatusText = "Requesting screen capture on phone..."
+        sendEnvelope(.screenMirrorRequest(ScreenMirrorRequestPayload(action: "START", maxWidth: maxWidth, fps: fps)), on: conn)
+        appendLog("Requested Screen Mirror START")
+    }
+
+    public func stopScreenMirror(to deviceId: String? = nil) {
+        isMirroringActive = false
+        mirrorStatusText = ""
+        if let conn = targetConnection(for: deviceId) {
+            sendEnvelope(.screenMirrorRequest(ScreenMirrorRequestPayload(action: "STOP")), on: conn)
+        }
+        appendLog("Stopped Screen Mirror")
     }
 
     public func sendComposeSms(phoneNumber: String, message: String, to deviceId: String? = nil) {
@@ -789,6 +826,10 @@ public final class LocalServer: ObservableObject {
             activeWriters.removeValue(forKey: transferId)?.abort(keepPartial: true)
             bulkConnections.removeValue(forKey: transferId)
         }
+        if mirrorConnectionIds.remove(id) != nil && mirrorConnectionIds.isEmpty {
+            isMirroringActive = false
+            mirrorStatusText = ""
+        }
         if let primary = primaryControlConnection, ObjectIdentifier(primary) == id {
             primaryControlConnection = controlConnections.values.first
         }
@@ -800,6 +841,7 @@ public final class LocalServer: ObservableObject {
             if let error {
                 Task { @MainActor [weak self] in
                     self?.appendLog("Receive error: \(error.localizedDescription)")
+                    self?.cleanupConnection(ObjectIdentifier(connection))
                 }
                 return
             }
@@ -863,6 +905,21 @@ public final class LocalServer: ObservableObject {
             } else {
                 sendText("BULK_READY:\(transferId)", on: connection)
             }
+            return
+        }
+
+        if text.hasPrefix("MIRROR_INIT:") {
+            let connId = ObjectIdentifier(connection)
+            controlConnections.removeValue(forKey: connId)
+            if let primary = primaryControlConnection, ObjectIdentifier(primary) == connId {
+                primaryControlConnection = controlConnections.values.first
+            }
+            connectedClients = controlConnections.count
+            mirrorConnectionIds.insert(connId)
+            isMirroringActive = true
+            mirrorStatusText = "Live"
+            sendText("MIRROR_READY", on: connection)
+            appendLog("Screen Mirror bulk stream connected")
             return
         }
 
@@ -1128,12 +1185,21 @@ public final class LocalServer: ObservableObject {
         case .remoteInput(let remote):
             handleRemoteInput(remote)
 
+        case .screenMirrorState(let state):
+            isMirroringActive = state.isActive
+            mirrorStatusText = state.message
+            if !state.isActive {
+                mirrorFrameData = nil
+            }
+            appendLog("Screen Mirror state: active=\(state.isActive) \(state.message)")
+
         default:
             break
         }
     }
 
     private func handleRemoteInput(_ remote: RemoteInputPayload) {
+        refreshAccessibilityPermission()
         switch remote.action {
         case "LOCK_MAC":
             let proc = Process()
@@ -1236,6 +1302,13 @@ public final class LocalServer: ObservableObject {
 
     private func handleIncomingBinary(_ data: Data, on connection: NWConnection) {
         let connId = ObjectIdentifier(connection)
+        if mirrorConnectionIds.contains(connId) {
+            if !data.isEmpty && data.count <= 4 * 1024 * 1024 {
+                mirrorFrameData = data
+                isMirroringActive = true
+            }
+            return
+        }
         guard let transferId = bulkStreamTransferIds[connId],
               let writer = activeWriters[transferId] else {
             return

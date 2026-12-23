@@ -127,6 +127,8 @@ class MainActivity : ComponentActivity() {
     private var hasNotifAccessState by mutableStateOf(false)
     private var hasPostNotifState by mutableStateOf(false)
     private var hasBatteryUnrestrictedState by mutableStateOf(false)
+    private var hasSmsPermissionState by mutableStateOf(false)
+    private var hasDndPolicyState by mutableStateOf(false)
     private var isPairedState by mutableStateOf(false)
     private var isAuthExpiredState by mutableStateOf(false)
     private var pairedHostState by mutableStateOf("")
@@ -149,6 +151,13 @@ class MainActivity : ComponentActivity() {
         } else {
             addLog("Photo access denied")
         }
+    }
+
+    private val smsPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        refreshPermissionStates()
+        addLog("Direct SMS permission: ${if (granted) "granted" else "denied"}")
     }
 
     private val notifPermLauncher = registerForActivityResult(
@@ -285,6 +294,8 @@ class MainActivity : ComponentActivity() {
                     hasNotificationAccess = hasNotifAccessState,
                     hasPostNotifications = hasPostNotifState,
                     hasBatteryUnrestricted = hasBatteryUnrestrictedState,
+                    hasSmsPermission = hasSmsPermissionState,
+                    hasDndPolicy = hasDndPolicyState,
                     nearbyMac = nearbyMacState,
                     pendingPinCode = pendingPinCodeState,
                     pendingPinHost = pendingPinHostState,
@@ -325,6 +336,19 @@ class MainActivity : ComponentActivity() {
                     onRequestPostNotifications = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    },
+                    onRequestSmsPermission = {
+                        smsPermLauncher.launch(Manifest.permission.SEND_SMS)
+                    },
+                    onOpenDndSettings = {
+                        runCatching { startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
+                    },
+                    onToggleMirror = {
+                        if (ScreenMirrorService.isRunning) {
+                            startService(Intent(this, ScreenMirrorService::class.java).apply { action = ScreenMirrorService.ACTION_STOP })
+                        } else {
+                            startActivity(Intent(this, ScreenMirrorActivity::class.java))
                         }
                     },
                     onOpenNotificationAccess = {
@@ -509,6 +533,10 @@ class MainActivity : ComponentActivity() {
         }
         val pm = getSystemService(POWER_SERVICE) as? PowerManager
         hasBatteryUnrestrictedState = pm?.isIgnoringBatteryOptimizations(packageName) == true
+        hasSmsPermissionState = ContextCompat.checkSelfPermission(this, Manifest.permission.SEND_SMS) ==
+            PackageManager.PERMISSION_GRANTED
+        val nm = getSystemService(NOTIFICATION_SERVICE) as? android.app.NotificationManager
+        hasDndPolicyState = nm?.isNotificationPolicyAccessGranted == true
         val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager
         val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
         isCellularOnlyState = caps != null &&
@@ -556,6 +584,8 @@ fun TwoWayLandingPage(
     hasNotificationAccess: Boolean,
     hasPostNotifications: Boolean,
     hasBatteryUnrestricted: Boolean,
+    hasSmsPermission: Boolean,
+    hasDndPolicy: Boolean,
     nearbyMac: NearbyMac?,
     pendingPinCode: String,
     pendingPinHost: String,
@@ -569,6 +599,9 @@ fun TwoWayLandingPage(
     onScanQr: () -> Unit,
     onReconnect: () -> Unit,
     onRequestPostNotifications: () -> Unit,
+    onRequestSmsPermission: () -> Unit,
+    onOpenDndSettings: () -> Unit,
+    onToggleMirror: () -> Unit,
     onOpenNotificationAccess: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onStartService: () -> Unit,
@@ -797,6 +830,8 @@ fun TwoWayLandingPage(
                             )
                             SetupRow("Notification Access", hasNotificationAccess, onOpenNotificationAccess)
                             SetupRow("Show Alerts", hasPostNotifications, onRequestPostNotifications)
+                            SetupRow("Direct SMS from Mac", hasSmsPermission, onRequestSmsPermission)
+                            SetupRow("Do Not Disturb (Silent Mode)", hasDndPolicy, onOpenDndSettings)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(
                                     onClick = onOpenBatterySettings,
@@ -1274,6 +1309,13 @@ fun TwoWayLandingPage(
                         ) {
                             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text("Slide Clicker & Trackpad", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                OutlinedButton(
+                                    onClick = onToggleMirror,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text(if (ScreenMirrorService.isRunning) "Stop Screen Mirror" else "Mirror Phone Screen to Mac")
+                                }
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     OutlinedButton(
                                         onClick = { ConnectionHub.activeClient?.sendRemoteInput("SLIDE_PREV") },

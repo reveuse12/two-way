@@ -28,7 +28,8 @@ struct TwoWaySpikeRunner {
             try await runMultiPhoneRoutingAndLimitTest()
             try runMacUpdaterAndNewPayloadsTest()
             try await runResumableTransferAndEdgeCasesTest()
-            print("ALL MACOS PHASE 0–4 + EDGE CASE + MULTI-PHONE TESTS PASSED (11/11)")
+            try await runScreenMirrorAndPartialPruneTest()
+            print("ALL MACOS PHASE 0–4 + EDGE CASE + MULTI-PHONE TESTS PASSED (12/12)")
         } catch {
             fputs("ERROR: \(error)\n", stderr)
             exit(1)
@@ -895,5 +896,74 @@ struct TwoWaySpikeRunner {
         assert(threwHashMismatch, "Expected hashMismatch on corrupted file")
 
         print("[PASS] 11/11 Edge cases: array/draft UpdaterManager, new payloads, resumable IncomingFileWriter & corruption guard")
+    }
+
+    static func runScreenMirrorAndPartialPruneTest() async throws {
+        // 1) Stale .partial pruning (72h old deleted, 1h old preserved)
+        let tempDest = FileManager.default.temporaryDirectory.appendingPathComponent("twoway-prune-\(UUID().uuidString)", isDirectory: true)
+        let partialDir = tempDest.appendingPathComponent(".partial", isDirectory: true)
+        try FileManager.default.createDirectory(at: partialDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDest) }
+
+        let staleURL = partialDir.appendingPathComponent("stale.part")
+        let freshURL = partialDir.appendingPathComponent("fresh.part")
+        FileManager.default.createFile(atPath: staleURL.path, contents: Data("old".utf8))
+        FileManager.default.createFile(atPath: freshURL.path, contents: Data("new".utf8))
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-72 * 3600)], ofItemAtPath: staleURL.path)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: freshURL.path)
+        IncomingFileWriter.pruneStalePartials(olderThanHours: 48, destinationDir: tempDest)
+        assert(!FileManager.default.fileExists(atPath: staleURL.path), "Expected 72h-old partial file pruned")
+        assert(FileManager.default.fileExists(atPath: freshURL.path), "Expected 1h-old partial file kept")
+
+        // 2) Live Screen Mirroring stream + empty/oversized frame guards + disconnect cleanup
+        let store = IdentityStore(tag: "com.twoway.test.runner")
+        let identity = try store.loadOrCreateIdentity()
+        let server = await MainActor.run { LocalServer(persistTrustedTokens: false) }
+        await MainActor.run { server.requirePairingAuth = false }
+        try await MainActor.run { try server.start(identity: identity.identity, advertiseBonjour: false, preferredPort: nil) }
+
+        var port: UInt16 = 0
+        for _ in 0..<40 {
+            port = await MainActor.run { server.boundPort }
+            if port > 0 { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        assert(port > 0, "Server failed to bind for mirror test")
+
+        let mirrorConn = try await makePinnedClient(port: port, path: "/ws/bulk", expectedFingerprint: identity.sha256Fingerprint)
+        let ready = try await sendAndReceiveText("MIRROR_INIT:dev-1", on: mirrorConn, metadata: NWProtocolWebSocket.Metadata(opcode: .text))
+        assert(ready == "MIRROR_READY", "Expected MIRROR_READY, got \(ready)")
+
+        let validFrame = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02])
+        let binMeta = NWProtocolWebSocket.Metadata(opcode: .binary)
+        let binCtx = NWConnection.ContentContext(identifier: "frame", metadata: [binMeta])
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            mirrorConn.send(content: validFrame, contentContext: binCtx, isComplete: true, completion: .contentProcessed { err in
+                if let err { cont.resume(throwing: err) } else { cont.resume() }
+            })
+        }
+        // Empty and oversized (> 4MB) frames must be ignored without overwriting validFrame
+        let oversized = Data(count: 4 * 1024 * 1024 + 10)
+        mirrorConn.send(content: Data(), contentContext: binCtx, isComplete: true, completion: .contentProcessed { _ in })
+        mirrorConn.send(content: oversized, contentContext: binCtx, isComplete: true, completion: .contentProcessed { _ in })
+
+        for _ in 0..<20 {
+            if await MainActor.run(body: { server.mirrorFrameData == validFrame }) { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let captured = await MainActor.run { server.mirrorFrameData }
+        let active = await MainActor.run { server.isMirroringActive }
+        assert(captured == validFrame, "Expected valid frame stored and oversized/empty ignored")
+        assert(active, "Expected isMirroringActive == true")
+
+        mirrorConn.cancel()
+        for _ in 0..<20 {
+            if await MainActor.run(body: { !server.isMirroringActive }) { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        let activeAfterClose = await MainActor.run { server.isMirroringActive }
+        assert(!activeAfterClose, "Expected isMirroringActive == false after disconnect")
+
+        print("[PASS] 12/12 Screen Mirror binary stream, empty/oversized frame guards, disconnect cleanup & stale .partial pruning")
     }
 }

@@ -301,6 +301,17 @@ class DualLaneClient(
         controlSocket?.send(WireCodec.remoteInput(outboundSeq.incrementAndGet(), action, dx, dy))
     }
 
+    fun sendScreenMirrorState(isActive: Boolean, width: Int = 0, height: Int = 0, message: String = "") {
+        controlSocket?.send(WireCodec.screenMirrorState(outboundSeq.incrementAndGet(), isActive, width, height, message))
+    }
+
+    fun openBulkWebSocket(listener: WebSocketListener): WebSocket {
+        val req = Request.Builder()
+            .url("wss://${params.ip}:${params.port}/ws/bulk")
+            .build()
+        return okHttp.newWebSocket(req, listener)
+    }
+
     fun sendBatteryStatus(levelPercent: Int, isCharging: Boolean, networkType: String) {
         if (context != null && !NotificationFilterStore.isMediaBatteryEnabled(context)) return
         sendOrQueue(priority = QueuePriority.LOW, queueKey = "battery") { seq ->
@@ -651,7 +662,55 @@ class DualLaneClient(
             "composeSms" -> {
                 handleComposeSms(obj.optString("phoneNumber"), obj.optString("message"))
             }
+            "screenMirrorRequest" -> {
+                val action = obj.optString("action")
+                val ctx = context ?: return
+                if (action == "START") {
+                    val maxWidth = obj.optInt("maxWidth", 540)
+                    val fps = obj.optInt("fps", 15)
+                    val intent = Intent(ctx, ScreenMirrorActivity::class.java).apply {
+                        putExtra(ScreenMirrorService.EXTRA_MAX_WIDTH, maxWidth)
+                        putExtra(ScreenMirrorService.EXTRA_FPS, fps)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    postActionNotification(
+                        ctx,
+                        id = 2003,
+                        title = "Start Screen Mirror",
+                        body = "Tap to mirror your phone screen to MacBook",
+                        intent = intent
+                    )
+                    runCatching { ctx.startActivity(intent) }
+                } else if (action == "STOP") {
+                    val stopIntent = Intent(ctx, ScreenMirrorService::class.java).apply {
+                        this.action = ScreenMirrorService.ACTION_STOP
+                    }
+                    runCatching { ctx.startService(stopIntent) }
+                }
+            }
         }
+    }
+
+    private fun postActionNotification(ctx: Context, id: Int, title: String, body: String, intent: Intent) {
+        val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val channelId = "twoway_actions"
+        nm.createNotificationChannel(
+            NotificationChannel(channelId, "TwoWay Actions", NotificationManager.IMPORTANCE_HIGH)
+        )
+        val pi = PendingIntent.getActivity(
+            ctx,
+            id,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = Notification.Builder(ctx, channelId)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setSmallIcon(android.R.drawable.ic_menu_send)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(id, notif)
     }
 
     private fun handleDeviceControl(command: String) {
@@ -673,7 +732,7 @@ class DualLaneClient(
                     onLog("Phone ringer set to Silent")
                 } else {
                     runCatching { audio?.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_MUTE, 0) }
-                    onLog("Muted media (grant DND policy access for full Silent mode)")
+                    onLog("Muted media — grant Do Not Disturb access in Modules for full Silent mode")
                 }
             }
             "VOL_UP" -> {
@@ -686,6 +745,13 @@ class DualLaneClient(
                 val intent = Intent(ctx, QuickCameraActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
+                postActionNotification(
+                    ctx,
+                    id = 2001,
+                    title = "Camera Snap Requested",
+                    body = "Tap to snap a photo and send it to MacBook",
+                    intent = intent
+                )
                 runCatching { ctx.startActivity(intent) }
                 onLog("Opened Camera Snap for Mac")
             }
@@ -764,6 +830,13 @@ class DualLaneClient(
             putExtra("sms_body", message)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+        postActionNotification(
+            ctx,
+            id = 2002,
+            title = "Send SMS to $phoneNumber",
+            body = "Tap to open Messages (or grant SMS permission in Modules)",
+            intent = intent
+        )
         runCatching { ctx.startActivity(intent) }
         onLog("Opened SMS composer for $phoneNumber")
     }

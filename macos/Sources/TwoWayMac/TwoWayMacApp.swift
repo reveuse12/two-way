@@ -960,6 +960,15 @@ struct LandingView: View {
                         Label("Phone Controls", systemImage: "slider.horizontal.3")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
+                        Button(server.isMirroringActive ? "Stop Mirror" : "Mirror Screen") {
+                            if server.isMirroringActive {
+                                server.stopScreenMirror()
+                            } else {
+                                server.startScreenMirror()
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                         Button(vm.showSmsComposer ? "Hide SMS" : "Quick SMS") {
                             withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                                 vm.showSmsComposer.toggle()
@@ -1010,6 +1019,60 @@ struct LandingView: View {
                 .padding(12)
                 .background(.quaternary.opacity(0.24))
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                if !server.hasAccessibilityPermission {
+                    HStack(spacing: 10) {
+                        Image(systemName: "hand.raised.fill")
+                            .foregroundStyle(Color.orange)
+                        Text("Grant Accessibility access so Android's Mac Remote (slides & trackpad) can control your cursor and keys.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Grant") { server.openAccessibilitySettings() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                    .padding(10)
+                    .background(Color.orange.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .onAppear { server.refreshAccessibilityPermission() }
+                }
+
+                if server.isMirroringActive || server.mirrorFrameData != nil || !server.mirrorStatusText.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label("Phone Screen Mirror", systemImage: "iphone.radiowaves.left.and.right")
+                                .font(.subheadline.weight(.semibold))
+                            if !server.mirrorStatusText.isEmpty {
+                                Text("• \(server.mirrorStatusText)")
+                                    .font(.caption)
+                                    .foregroundStyle(server.isMirroringActive ? Color.green : .secondary)
+                            }
+                            Spacer()
+                            Button("Stop") { server.stopScreenMirror() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                        if let data = server.mirrorFrameData, let nsImage = NSImage(data: data) {
+                            Image(nsImage: nsImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(maxWidth: .infinity, maxHeight: 360)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        } else {
+                            HStack {
+                                ProgressView().controlSize(.small)
+                                Text("Waiting for screen capture approval on your phone...")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 12)
+                        }
+                    }
+                    .padding(12)
+                    .background(.quaternary.opacity(0.28))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
 
                 // Recent Phone Photos Strip
                 VStack(alignment: .leading, spacing: 8) {
@@ -1451,6 +1514,18 @@ struct LandingView: View {
                     get: { vm.server.quietModeEnabled },
                     set: { vm.server.quietModeEnabled = $0 }
                 ))
+                HStack {
+                    Text("Accessibility (Mac Remote)")
+                        .font(.subheadline)
+                    Spacer()
+                    Text(vm.server.hasAccessibilityPermission ? "Granted" : "Not Granted")
+                        .font(.caption)
+                        .foregroundStyle(vm.server.hasAccessibilityPermission ? Color.green : Color.orange)
+                    if !vm.server.hasAccessibilityPermission {
+                        Button("Open Settings") { vm.server.openAccessibilitySettings() }
+                            .controlSize(.small)
+                    }
+                }
                 HStack {
                     Text("App Updates")
                         .font(.subheadline)

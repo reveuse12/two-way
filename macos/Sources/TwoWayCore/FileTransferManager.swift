@@ -136,6 +136,25 @@ public final class IncomingFileWriter: @unchecked Sendable {
         }
     }
 
+    public static func pruneStalePartials(olderThanHours hours: Double = 48, destinationDir: URL? = nil) {
+        let defaultDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("TwoWay", isDirectory: true)
+        let partialDir = (destinationDir ?? defaultDir).appendingPathComponent(".partial", isDirectory: true)
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: partialDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-hours * 3600)
+        for url in urls {
+            if let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+               let modified = vals.contentModificationDate,
+               modified < cutoff {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
     private func uniqueDestinationURL(for fileName: String) -> URL {
         let candidate = destinationDir.appendingPathComponent(fileName)
         if !FileManager.default.fileExists(atPath: candidate.path) {
