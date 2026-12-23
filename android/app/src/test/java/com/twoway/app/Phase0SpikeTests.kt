@@ -176,6 +176,43 @@ class Phase0SpikeTests {
     }
 
     @Test
+    fun edgeCasesUpdaterOtpHotspotAndRemoteInput() {
+        // 1) AppUpdateChecker: draft skipped, multi-digit semver, fallback to html_url when no .apk
+        val arrayJson = """
+            [
+              {"tag_name": "v9.9.9", "draft": true, "html_url": "https://example.com/draft"},
+              {"tag_name": "v1.10.0-alpha", "draft": false, "html_url": "https://example.com/rel", "published_at": "2026-12-22T00:00:00Z", "assets": []}
+            ]
+        """.trimIndent()
+        val parsed = AppUpdateChecker.parseLatestRelease(arrayJson, "1.0.1-alpha", 0L)
+        assertNotNull(parsed)
+        assertEquals("v1.10.0-alpha", parsed!!.versionTag)
+        assertEquals("https://example.com/rel", parsed.downloadUrl)
+        assertNull(AppUpdateChecker.parseLatestRelease(arrayJson, "2.0.0-alpha", 0L))
+
+        // 2) OTP extraction edge cases (4-digit, 8-digit, non-OTP numbers ignored)
+        assertEquals("9182", NotificationBridgeService.extractOtpCode("Auth", "Your 2FA PIN is 9182"))
+        assertEquals("87654321", NotificationBridgeService.extractOtpCode("Login", "One-time passcode: 87654321"))
+        assertNull(NotificationBridgeService.extractOtpCode("Invoice", "Amount due 45000 INR"))
+
+        // 3) Hotspot subnet prefix invalid / IPv6 cases
+        assertNull(MacDiscoveryHub.subnetPrefix24("fe80::1"))
+        assertNull(MacDiscoveryHub.subnetPrefix24("not-an-ip"))
+
+        // 4) RemoteInput and MediaState with artwork/duration
+        val remoteJson = WireCodec.remoteInput(12, "MOUSE_MOVE", dx = 8.5, dy = -3.0)
+        val parsedRemote = WireCodec.parsePayloadType(remoteJson)
+        assertEquals("remoteInput", parsedRemote?.first)
+        assertEquals("MOUSE_MOVE", parsedRemote?.second?.getString("action"))
+
+        val mediaJson = WireCodec.mediaState(13, "Track", "Band", true, 1000L, durationMs = 120000L, artworkBase64 = "AQID")
+        val parsedMedia = WireCodec.parsePayloadType(mediaJson)
+        assertEquals("media", parsedMedia?.first)
+        assertEquals(120000L, parsedMedia?.second?.getLong("durationMs"))
+        assertEquals("AQID", parsedMedia?.second?.getString("artworkBase64"))
+    }
+
+    @Test
     fun edgeCasesMalformedPayloadsSha256AndUriNormalization() {
         // Uppercase SHA-256 hex in URI normalizes to lowercase
         val upperFp = "A".repeat(64)

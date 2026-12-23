@@ -27,7 +27,8 @@ struct TwoWaySpikeRunner {
             try await runPhase3And4Tests()
             try await runMultiPhoneRoutingAndLimitTest()
             try runMacUpdaterAndNewPayloadsTest()
-            print("ALL MACOS PHASE 0–4 + EDGE CASE + MULTI-PHONE TESTS PASSED (10/10)")
+            try await runResumableTransferAndEdgeCasesTest()
+            print("ALL MACOS PHASE 0–4 + EDGE CASE + MULTI-PHONE TESTS PASSED (11/11)")
         } catch {
             fputs("ERROR: \(error)\n", stderr)
             exit(1)
@@ -836,5 +837,63 @@ struct TwoWaySpikeRunner {
             throw NSError(domain: "TwoWayTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected pinPrompt payload"])
         }
         print("[PASS] 10/10 Mac UpdaterManager release parsing & Nearby PIN / RecentPhotos payloads")
+    }
+
+    static func runResumableTransferAndEdgeCasesTest() async throws {
+        // 1) UpdaterManager: skip drafts, reject downgrades, handle multi-digit semver
+        let arrayJson = """
+        [
+          { "tag_name": "v9.9.9", "draft": true, "html_url": "https://github.com/reveuse12/two-way/releases/tag/v9.9.9" },
+          { "tag_name": "v1.10.0", "draft": false, "html_url": "https://github.com/reveuse12/two-way/releases/tag/v1.10.0", "assets": [] }
+        ]
+        """.data(using: .utf8)!
+        let u1 = UpdaterManager.parseLatestRelease(data: arrayJson, currentVersion: "1.2.0")
+        assert(u1?.latestVersion == "1.10.0", "Expected draft skipped and 1.10.0 > 1.2.0")
+        assert(UpdaterManager.parseLatestRelease(data: arrayJson, currentVersion: "2.0.0") == nil, "Expected downgrade ignored")
+
+        // 2) New wire payloads roundtrip (deviceControl, composeSms, remoteInput, media artwork/duration)
+        let enc = JSONEncoder()
+        let dec = JSONDecoder()
+        for env in [
+            WireEnvelope(sequenceId: 1, payload: .deviceControl(DeviceControlPayload(command: "RING_VIBRATE"))),
+            WireEnvelope(sequenceId: 2, payload: .composeSms(ComposeSmsPayload(phoneNumber: "+15550199", message: "On my way"))),
+            WireEnvelope(sequenceId: 3, payload: .remoteInput(RemoteInputPayload(action: "MOUSE_MOVE", dx: 12.5, dy: -4.0))),
+            WireEnvelope(sequenceId: 4, payload: .media(MediaControlPayload(command: .state, title: "Song", artist: "Artist", isPlaying: true, positionMs: 5000, durationMs: 180000, artworkBase64: "AQID")))
+        ] {
+            let round = try dec.decode(WireEnvelope.self, from: try enc.encode(env))
+            assert(round.sequenceId == env.sequenceId, "Expected sequenceId roundtrip")
+        }
+
+        // 3) Resumable IncomingFileWriter: partial chunk preserved on abort(keepPartial: true), resumed & verified
+        let tempDest = FileManager.default.temporaryDirectory.appendingPathComponent("twoway-resume-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDest) }
+        let fullData = Data("ABCDEFGHIJKLMNOPQRSTUVWXYZ".utf8)
+        let fullSha = SHA256.hash(data: fullData).map { String(format: "%02x", $0) }.joined()
+        let offer = FileOfferPayload(fileName: "alphabet.txt", mimeType: "text/plain", fileSize: UInt64(fullData.count), sha256Hash: fullSha)
+
+        let writer1 = try IncomingFileWriter(offer: offer, destinationDir: tempDest)
+        assert(writer1.resumeOffset == 0, "Expected fresh transfer resumeOffset == 0")
+        try writer1.appendChunk(fullData.prefix(10))
+        writer1.abort(keepPartial: true)
+
+        let writer2 = try IncomingFileWriter(offer: offer, destinationDir: tempDest)
+        assert(writer2.resumeOffset == 10, "Expected resumed transfer resumeOffset == 10")
+        try writer2.appendChunk(fullData.dropFirst(10))
+        let savedURL = try writer2.finalize()
+        assert(try Data(contentsOf: savedURL) == fullData, "Expected resumed file contents to match")
+
+        // 4) Corrupted partial SHA-256 must fail finalize and clean up partial
+        let badOffer = FileOfferPayload(fileName: "bad.txt", mimeType: "text/plain", fileSize: 5, sha256Hash: String(repeating: "0", count: 64))
+        let badWriter = try IncomingFileWriter(offer: badOffer, destinationDir: tempDest)
+        try badWriter.appendChunk(Data("hello".utf8))
+        var threwHashMismatch = false
+        do {
+            _ = try badWriter.finalize()
+        } catch {
+            threwHashMismatch = true
+        }
+        assert(threwHashMismatch, "Expected hashMismatch on corrupted file")
+
+        print("[PASS] 11/11 Edge cases: array/draft UpdaterManager, new payloads, resumable IncomingFileWriter & corruption guard")
     }
 }
